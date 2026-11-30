@@ -1289,7 +1289,14 @@ class RigolAdapter(DeviceAdapter):
 
         snapshot: dict[str, float] = {}
         for channel, config in self._last_config.items():
-            snapshot[f"rigol.{channel}.frequency"] = config.frequency_hz
+            waveform = config.waveform.upper()
+            if waveform == "DC":
+                snapshot[f"rigol.{channel}.offset"] = (
+                    config.high_level_v + config.low_level_v
+                ) / 2.0
+                continue
+            if waveform != "NOIS":
+                snapshot[f"rigol.{channel}.frequency"] = config.frequency_hz
             snapshot[f"rigol.{channel}.high_level"] = config.high_level_v
             snapshot[f"rigol.{channel}.low_level"] = config.low_level_v
             # These are views of the accepted endpoints. An individual

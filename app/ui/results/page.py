@@ -29,18 +29,28 @@ from qfluentwidgets import (
 )
 
 from app.storage import (
+    CONTINUOUS_LOG_SCHEMA,
+    QUICKSAVE_SCHEMA,
     Hdf5RunReader,
     ThatecRunReader,
+    inspect_spectrogram_session_summary,
+    load_continuous_spectrogram_log,
+    load_spectrogram_quicksave,
     read_pythat_run_data,
 )
 from app.storage.filesystem_paths import native_path
 from app.storage.heatmap_analysis_store import read_heatmap_analysis
+from app.storage.spectrogram_session_store import (
+    LoadedContinuousSpectrogramLog,
+    LoadedQuickSave,
+)
 from app.ui.results.batch_dialog import BatchPostprocessDialog
 from app.ui.results.data_classifier import find_heatmap_rows
 from app.ui.results.file_browser import FileBrowserPanel
 from app.ui.results.heatmap_tab import HeatmapResultsTab
 from app.ui.results.metadata_panel import MetadataPanel
 from app.ui.results.scalar_tab import ScalarResultsTab
+from app.ui.results.spectrogram_session_tab import SpectrogramSessionTab
 from app.ui.results.spectrum_tab import SpectrumResultsTab
 from app.ui.results.state_card import ResultsStateCard
 from app.ui.results.sweep_tree_panel import SweepTreePanel
@@ -60,6 +70,7 @@ class _ResultPayload:
     references: tuple[object, ...]
     pythat_data: object | None
     derived_heatmap: object | None = None
+    spectrogram_session: LoadedQuickSave | LoadedContinuousSpectrogramLog | None = None
 
 
 def _read_result_payload(path: Path) -> _ResultPayload:
@@ -68,6 +79,20 @@ def _read_result_payload(path: Path) -> _ResultPayload:
     derived = read_heatmap_analysis(path)
     if derived is not None:
         return _ResultPayload(path, None, (), False, None, (), (), None, derived)
+    session_summary = inspect_spectrogram_session_summary(path)
+    if session_summary is not None:
+        if session_summary.schema == QUICKSAVE_SCHEMA:
+            loaded_session: LoadedQuickSave | LoadedContinuousSpectrogramLog | None = (
+                load_spectrogram_quicksave(path)
+            )
+        elif session_summary.schema == CONTINUOUS_LOG_SCHEMA:
+            loaded_session = load_continuous_spectrogram_log(path)
+        else:
+            loaded_session = None
+        if loaded_session is not None:
+            return _ResultPayload(
+                path, None, (), False, None, (), (), None, None, loaded_session
+            )
     thatec_run = ThatecRunReader.describe(path)
     try:
         tree = ThatecRunReader.tree(path)
@@ -136,6 +161,8 @@ class _FluentResultSections(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         self.navigation = SegmentedWidget(self)
+        self.navigation.setMinimumWidth(0)
+        self.navigation.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.compact_navigation = ComboBox(self)
         self.compact_navigation.setAccessibleName("Results section")
         self.compact_navigation.hide()
@@ -185,9 +212,11 @@ class _FluentResultSections(QWidget):
     def minimumSizeHint(self) -> QSize:
         cur = self.stack.currentWidget()
         nav_hint = self.navigation.minimumSizeHint()
+        compact_hint = self.compact_navigation.minimumSizeHint()
+        min_nav_w = min(nav_hint.width(), max(140, compact_hint.width()))
         if cur is not None:
             c_hint = cur.minimumSizeHint()
-            return QSize(max(c_hint.width(), nav_hint.width()), c_hint.height() + nav_hint.height() + 8)
+            return QSize(max(c_hint.width(), min_nav_w), c_hint.height() + nav_hint.height() + 8)
         return super().minimumSizeHint()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -390,6 +419,12 @@ class ResultsPage(QWidget):
         self._heatmap_index = self.result_tabs.addTab(
             self.heatmap_tab, "Heatmaps", icon=FluentIcon.TILES
         )
+
+        # Tab: Spectrogram session (QuickSave & Continuous Spectrogram Logs)
+        self.spectrogram_tab = SpectrogramSessionTab()
+        self._spectrogram_index = self.result_tabs.addTab(
+            self.spectrogram_tab, "Spectrogram", icon=FluentIcon.MEDIA
+        )
         self._batch_dialog = None
         self.heatmap_tab.batch_requested.connect(self._open_batch_postprocessing)
         self.heatmap_tab.powerpoint_requested.connect(
@@ -453,6 +488,9 @@ class ResultsPage(QWidget):
         self.spectrum_tab.device_state_changed.connect(
             self.metadata_panel.show_device_state
         )
+        self.spectrogram_tab.device_state_changed.connect(
+            self.metadata_panel.show_device_state
+        )
 
         self._syncing_processing = False
         self._reference_view_active = False
@@ -472,6 +510,7 @@ class ResultsPage(QWidget):
 
         # Initial state
         self._set_heatmap_visible(False)
+        self._set_spectrogram_mode(False)
         self.file_browser.refresh()
         if self.file_browser.has_files():
             self._show_result_state(
@@ -640,6 +679,8 @@ class ResultsPage(QWidget):
         self.spectrum_tab.clear()
         self.heatmap_tab.clear()
         self.scalar_tab.clear()
+        self.spectrogram_tab.clear()
+        self._set_spectrogram_mode(False)
         self._set_heatmap_visible(False)
 
         if path_or_none is None:
@@ -736,6 +777,7 @@ class ResultsPage(QWidget):
         if payload.derived_heatmap is not None:
             self._thatec_run = None
             self._loaded_signature = self._requested_signature
+            self._set_spectrogram_mode(False)
             self._update_header_context(payload.path.name, "● Derived Heatmap", "neutral")
             self.metadata_panel.show_heatmap_analysis(payload.path, payload.derived_heatmap.metadata)
             self.metadata_panel.show_pythat(None)
@@ -746,6 +788,42 @@ class ResultsPage(QWidget):
             self.result_tabs.setCurrentIndex(self._heatmap_index)
             self.result_state.hide()
             return
+        if payload.spectrogram_session is not None:
+            loaded_session = payload.spectrogram_session
+            self._thatec_run = None
+            self._loaded_signature = self._requested_signature
+            self._thatec_tree = ()
+            self._thatec_tree_available = False
+            self.open_sweep_button.setEnabled(False)
+            self.resume_button.setEnabled(False)
+            if isinstance(loaded_session, LoadedQuickSave):
+                raw_status = (loaded_session.status or "completed").strip().lower()
+                status_text = f"● QuickSave · {raw_status.capitalize()}"
+                status_key = "completed" if raw_status == "completed" else "neutral"
+            else:
+                if (
+                    not loaded_session.cleanly_closed
+                    or loaded_session.running
+                    or loaded_session.status == "running"
+                ):
+                    status_text = "● Spectrogram Log · Interrupted"
+                    status_key = "incomplete"
+                else:
+                    raw_status = (loaded_session.status or "completed").strip().lower()
+                    status_text = f"● Spectrogram Log · {raw_status.capitalize()}"
+                    status_key = (
+                        raw_status
+                        if raw_status in {"completed", "aborted", "faulted", "incomplete"}
+                        else "neutral"
+                    )
+            self._update_header_context(payload.path.name, status_text, status_key)
+            self.metadata_panel.show_spectrogram_session(loaded_session)
+            self._set_spectrogram_mode(True)
+            self.spectrogram_tab.load_session(loaded_session)
+            self.result_tabs.setCurrentIndex(self._spectrogram_index)
+            self.result_state.hide()
+            return
+        self._set_spectrogram_mode(False)
         self._thatec_run = payload.thatec_run
         self._loaded_signature = self._requested_signature
         self._thatec_tree = payload.tree
@@ -887,6 +965,9 @@ class ResultsPage(QWidget):
         self.heatmap_tab._invalidate_pending_read()
         self.scalar_tab.cancel_read()
         self.scalar_tab._read_pool.clear()
+        self.spectrogram_tab._play_timer.stop()
+        self.spectrogram_tab.cancel_analysis()
+        self.spectrogram_tab._analysis_pool.clear()
         deadline = time.monotonic() + timeout_ms / 1000
         if self._batch_dialog is not None:
             self._batch_dialog.request_stop()
@@ -895,7 +976,9 @@ class ResultsPage(QWidget):
                      self.spectrum_tab.peak_tools.pool,
                      self.sweep_tree._detail_pool,
                      self.heatmap_tab._read_pool, self.heatmap_tab.heatmap._export_pool,
-                     self.scalar_tab._read_pool, self._batch_dialog.pool if self._batch_dialog else None):
+                     self.scalar_tab._read_pool,
+                     self.spectrogram_tab._analysis_pool,
+                     self._batch_dialog.pool if self._batch_dialog else None):
             if pool is None:
                 continue
             remaining = max(0, int((deadline-time.monotonic()) * 1000))
@@ -950,6 +1033,31 @@ class ResultsPage(QWidget):
     def _set_heatmap_visible(self, visible: bool) -> None:
         """Show or hide the Heatmaps tab."""
         self.result_tabs.setTabVisible(self._heatmap_index, visible)
+        self.result_tabs._schedule_navigation_sync()
+
+    def _set_spectrogram_mode(self, active: bool) -> None:
+        """Toggle between Anritsu spectrogram session tabs and regular sweep tabs."""
+        self.result_tabs.setTabVisible(self._spectrogram_index, active)
+        self.result_tabs.setTabVisible(self._tree_index, not active)
+        self.result_tabs.setTabVisible(self._scalar_index, not active)
+        self.result_tabs.setTabVisible(self._spectrum_index, not active)
+        if active:
+            self.result_tabs.setTabVisible(self._heatmap_index, False)
+        self.result_tabs._sync_navigation_mode()
+        nav = self.result_tabs.navigation
+        if nav.layout() is not None:
+            nav.layout().activate()
+        nav.updateGeometry()
+        QTimer.singleShot(0, self, self._resync_result_tab_indicator)
+
+    def _resync_result_tab_indicator(self) -> None:
+        idx = self.result_tabs.stack.currentIndex()
+        if 0 <= idx < len(self.result_tabs._routes):
+            route = self.result_tabs._routes[idx]
+            widget = self.result_tabs.navigation.widget(route)
+            if widget is not None and not widget.isHidden():
+                self.result_tabs.navigation.setCurrentItem(route)
+                self.result_tabs.navigation.update()
 
     def _switch_to_spectrum(self, *_args: object) -> None:
         """Switch to the Spectrum tab (called after cross-tab navigation)."""

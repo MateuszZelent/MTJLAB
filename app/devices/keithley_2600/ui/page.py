@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -39,7 +39,7 @@ from app.devices.keithley_2600 import (
 )
 from app.devices.keithley_2600.adapter import KeithleyMeasurement
 from app.domain.errors import ConfigurationError, SafetyViolation
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.manual_metadata import DeviceStateSnapshot, ManualMetadataValue
 from app.domain.quick_controls import (
     _QUANTITY,
     QuickConfigureCommand,
@@ -2267,7 +2267,10 @@ class KeithleyPage(QWidget):
         ] = {}
         self._characterization_policy_runtime: dict[str, str] = {}
         self._latest_measurements: dict[str, KeithleyMeasurement] = {}
+        self._latest_measurement_recorded_at: dict[str, datetime] = {}
         self._last_configuration_readback: KeithleyConfigurationReadback | None = None
+        self._last_configuration_readback_at: datetime | None = None
+        self._confirmed_output_off_modes: dict[str, str] = {}
         self._ramp_pending = False
         self._readback_pending = False
         self._device_state_value = "DISCONNECTED"
@@ -4140,7 +4143,10 @@ class KeithleyPage(QWidget):
             self._execution_measurement_records.clear()
             self._last_execution_render = None
             self._latest_measurements.clear()
+            self._latest_measurement_recorded_at.clear()
             self._last_configuration_readback = None
+            self._last_configuration_readback_at = None
+            self._confirmed_output_off_modes.clear()
             self._live_timer.stop()
             self._compliance_channels.clear()
             self._compliance_warning_channels.clear()
@@ -4217,10 +4223,23 @@ class KeithleyPage(QWidget):
 
     def _update_channel_measurement(self, measurement: object, *, recorded_at_utc: object = None) -> None:
         channel = str(getattr(measurement, "channel"))
+        recorded_dt: datetime | None = None
+        if isinstance(recorded_at_utc, datetime) and recorded_at_utc.tzinfo is not None:
+            recorded_dt = recorded_at_utc.astimezone(UTC)
+        elif isinstance(recorded_at_utc, str):
+            try:
+                parsed = datetime.fromisoformat(recorded_at_utc)
+                if parsed.tzinfo is not None:
+                    recorded_dt = parsed.astimezone(UTC)
+            except ValueError:
+                recorded_dt = None
         if isinstance(measurement, KeithleyMeasurement) or hasattr(
             measurement, "measurement_path_connected"
         ):
             self._latest_measurements[channel] = measurement
+            self._latest_measurement_recorded_at[channel] = (
+                recorded_dt or datetime.now(UTC)
+            )
         voltage = float(getattr(measurement, "voltage_v"))
         current = float(getattr(measurement, "current_a"))
         power = float(getattr(measurement, "power_w"))
@@ -4802,6 +4821,7 @@ class KeithleyPage(QWidget):
         """Return only Keithley values confirmed by a measurement/readback."""
 
         values: list[ManualMetadataValue] = []
+        seen_keys: set[str] = set()
 
         def add(
             key: str,
@@ -4811,9 +4831,16 @@ class KeithleyPage(QWidget):
             value: float | None,
             *,
             source: str,
+            recorded_at_utc: datetime | None = None,
         ) -> None:
-            if value is None or not math.isfinite(float(value)):
+            if (
+                key in seen_keys
+                or value is None
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
                 return
+            seen_keys.add(key)
             values.append(
                 ManualMetadataValue(
                     key=key,
@@ -4823,10 +4850,12 @@ class KeithleyPage(QWidget):
                     unit=unit,
                     value_si=float(value),
                     source=source,
+                    recorded_at_utc=recorded_at_utc,
                 )
             )
 
         for channel, measurement in sorted(self._latest_measurements.items()):
+            recorded_at = self._latest_measurement_recorded_at.get(channel)
             add(
                 f"keithley.{channel}.current_a",
                 f"Keithley {channel} · measured current",
@@ -4834,6 +4863,7 @@ class KeithleyPage(QWidget):
                 "A",
                 measurement.current_a,
                 source="last confirmed Keithley measurement",
+                recorded_at_utc=recorded_at,
             )
             add(
                 f"keithley.{channel}.voltage_v",
@@ -4842,6 +4872,7 @@ class KeithleyPage(QWidget):
                 "V",
                 measurement.voltage_v,
                 source="last confirmed Keithley measurement",
+                recorded_at_utc=recorded_at,
             )
             add(
                 f"keithley.{channel}.power_w",
@@ -4850,6 +4881,7 @@ class KeithleyPage(QWidget):
                 "W",
                 measurement.power_w,
                 source="last confirmed Keithley measurement",
+                recorded_at_utc=recorded_at,
             )
             if abs(measurement.current_a) > 1e-15:
                 add(
@@ -4859,10 +4891,12 @@ class KeithleyPage(QWidget):
                     "ohm",
                     abs(measurement.voltage_v / measurement.current_a),
                     source="derived from last confirmed Keithley measurement",
+                    recorded_at_utc=recorded_at,
                 )
 
         readback = self._last_configuration_readback
         if readback is not None:
+            readback_at = self._last_configuration_readback_at
             for channel in readback.channels:
                 prefix = f"keithley.{channel.channel}"
                 source_dimension = (
@@ -4871,28 +4905,42 @@ class KeithleyPage(QWidget):
                     else DIMENSION_VOLTAGE
                 )
                 source_unit = "A" if channel.source_mode == "current" else "V"
+                source_suffix = "a" if source_unit == "A" else "v"
                 compliance_dimension = (
                     DIMENSION_VOLTAGE
                     if channel.source_mode == "current"
                     else DIMENSION_CURRENT
                 )
                 compliance_unit = "V" if channel.source_mode == "current" else "A"
+                compliance_suffix = "v" if compliance_unit == "V" else "a"
                 add(
-                    f"{prefix}.source_level_{'a' if source_unit == 'A' else 'v'}",
+                    f"{prefix}.source_level_{source_suffix}",
                     f"Keithley {channel.channel} · source {channel.source_mode}",
                     source_dimension,
                     source_unit,
                     channel.source_level_si,
                     source="last confirmed Keithley configuration",
+                    recorded_at_utc=readback_at,
                 )
                 add(
-                    f"{prefix}.compliance_{'v' if compliance_unit == 'V' else 'a'}",
+                    f"{prefix}.compliance_{compliance_suffix}",
                     f"Keithley {channel.channel} · compliance",
                     compliance_dimension,
                     compliance_unit,
                     channel.compliance_si,
                     source="last confirmed Keithley configuration",
+                    recorded_at_utc=readback_at,
                 )
+                if math.isfinite(float(channel.source_range_si)) and float(channel.source_range_si) > 0:
+                    add(
+                        f"{prefix}.source_range_{source_suffix}",
+                        f"Keithley {channel.channel} · source range",
+                        source_dimension,
+                        source_unit,
+                        channel.source_range_si,
+                        source="last confirmed Keithley configuration",
+                        recorded_at_utc=readback_at,
+                    )
                 add(
                     f"{prefix}.nplc",
                     f"Keithley {channel.channel} · NPLC",
@@ -4900,8 +4948,12 @@ class KeithleyPage(QWidget):
                     "PLC",
                     channel.nplc,
                     source="last confirmed Keithley configuration",
+                    recorded_at_utc=readback_at,
                 )
-                if not channel.measure_voltage_autorange:
+                if (
+                    math.isfinite(float(channel.measure_voltage_range_v))
+                    and float(channel.measure_voltage_range_v) > 0
+                ):
                     add(
                         f"{prefix}.measure_voltage_range_v",
                         f"Keithley {channel.channel} · voltage range",
@@ -4909,8 +4961,12 @@ class KeithleyPage(QWidget):
                         "V",
                         channel.measure_voltage_range_v,
                         source="last confirmed Keithley configuration",
+                        recorded_at_utc=readback_at,
                     )
-                if not channel.measure_current_autorange:
+                if (
+                    math.isfinite(float(channel.measure_current_range_a))
+                    and float(channel.measure_current_range_a) > 0
+                ):
                     add(
                         f"{prefix}.measure_current_range_a",
                         f"Keithley {channel.channel} · current range",
@@ -4918,8 +4974,145 @@ class KeithleyPage(QWidget):
                         "A",
                         channel.measure_current_range_a,
                         source="last confirmed Keithley configuration",
+                        recorded_at_utc=readback_at,
                     )
+                add(
+                    f"{prefix}.source_delay_s",
+                    f"Keithley {channel.channel} · source delay",
+                    DIMENSION_TIME,
+                    "s",
+                    channel.source_delay_s,
+                    source="last confirmed Keithley configuration",
+                    recorded_at_utc=readback_at,
+                )
+                if channel.measure_delay_s is not None:
+                    add(
+                        f"{prefix}.measure_delay_s",
+                        f"Keithley {channel.channel} · measure delay",
+                        DIMENSION_TIME,
+                        "s",
+                        channel.measure_delay_s,
+                        source="last confirmed Keithley configuration",
+                        recorded_at_utc=readback_at,
+                    )
+                add(
+                    f"{prefix}.measure_delay_factor",
+                    f"Keithley {channel.channel} · measure delay factor",
+                    None,
+                    "1",
+                    channel.measure_delay_factor,
+                    source="last confirmed Keithley configuration",
+                    recorded_at_utc=readback_at,
+                )
+        else:
+            for channel, measurement in sorted(self._latest_measurements.items()):
+                source_mode = getattr(measurement, "source_mode", None)
+                source_level = getattr(measurement, "source_level_si", None)
+                if source_mode not in {"current", "voltage"} or source_level is None:
+                    continue
+                source_dimension = (
+                    DIMENSION_CURRENT if source_mode == "current" else DIMENSION_VOLTAGE
+                )
+                source_unit = "A" if source_mode == "current" else "V"
+                source_suffix = "a" if source_unit == "A" else "v"
+                add(
+                    f"keithley.{channel}.source_level_{source_suffix}",
+                    f"Keithley {channel} · source {source_mode}",
+                    source_dimension,
+                    source_unit,
+                    source_level,
+                    source="last confirmed Keithley measurement",
+                    recorded_at_utc=self._latest_measurement_recorded_at.get(channel),
+                )
         return tuple(values)
+
+    def station_state_snapshot(
+        self,
+        *,
+        idn: str = "",
+        connection_state: str | None = None,
+    ) -> DeviceStateSnapshot:
+        """Return a non-blocking cached snapshot of Keithley channels without I/O."""
+
+        state = (
+            (connection_state or self._device_state_value or "disconnected")
+            .strip()
+            .lower()
+            .replace(" ", "_")
+        )
+        readback = self._last_configuration_readback
+        readback_by_channel = (
+            {item.channel: item for item in readback.channels}
+            if readback is not None
+            else {}
+        )
+        attributes: dict[str, str | bool | int | float | None] = {}
+        for channel in ("A", "B"):
+            rb = readback_by_channel.get(channel)
+            meas = self._latest_measurements.get(channel)
+            if self._output_state_known.get(channel):
+                output_enabled: bool | None = bool(self._output_states[channel])
+            elif rb is not None:
+                output_enabled = bool(rb.output_enabled)
+            elif meas is not None and hasattr(meas, "output_enabled"):
+                output_enabled = bool(meas.output_enabled)
+            else:
+                output_enabled = None
+            output_off_mode = (
+                rb.output_off_mode
+                if rb is not None
+                else self._confirmed_output_off_modes.get(channel)
+            )
+            source_mode = (
+                rb.source_mode
+                if rb is not None
+                else (
+                    getattr(meas, "source_mode", None)
+                    if meas is not None
+                    else None
+                )
+            )
+            if meas is not None and hasattr(meas, "compliance_detected"):
+                compliance_detected: bool | None = bool(meas.compliance_detected)
+            elif (
+                channel in self._compliance_channels
+                or channel in self._compliance_warning_channels
+            ):
+                compliance_detected = True
+            else:
+                compliance_detected = None
+            path_connected = (
+                bool(getattr(meas, "measurement_path_connected", True))
+                if meas is not None
+                else None
+            )
+            prefix = f"ch_{channel}"
+            attributes[f"{prefix}.output_enabled"] = output_enabled
+            attributes[f"{prefix}.output_off_mode"] = output_off_mode
+            attributes[f"{prefix}.source_mode"] = source_mode
+            attributes[f"{prefix}.sense_mode"] = rb.sense_mode if rb is not None else None
+            attributes[f"{prefix}.source_autorange"] = (
+                bool(rb.source_autorange) if rb is not None else None
+            )
+            attributes[f"{prefix}.measure_voltage_autorange"] = (
+                bool(rb.measure_voltage_autorange) if rb is not None else None
+            )
+            attributes[f"{prefix}.measure_current_autorange"] = (
+                bool(rb.measure_current_autorange) if rb is not None else None
+            )
+            attributes[f"{prefix}.compliance_detected"] = compliance_detected
+            attributes[f"{prefix}.compliance_policy"] = self._compliance_policy.get(channel)
+            attributes[f"{prefix}.measurement_path_connected"] = path_connected
+
+        return DeviceStateSnapshot(
+            device_id="keithley",
+            device_label="Keithley 2600A",
+            connection_state=state,
+            captured_at_utc=datetime.now(UTC),
+            idn=idn,
+            numeric_values=self.manual_metadata_values(),
+            attributes=attributes,
+        )
 
     def _default_form_snapshot(self, channel: str) -> KeithleyConfigurationSnapshot:
         defaults = self._station_settings.keithley.safety.channels[channel].defaults
@@ -5909,8 +6102,10 @@ class KeithleyPage(QWidget):
             result, KeithleyConfigurationReadback
         ):
             self._last_configuration_readback = result
+            self._last_configuration_readback_at = datetime.now(UTC)
             self._readback_pending = False
             for channel in result.channels:
+                self._confirmed_output_off_modes[channel.channel] = channel.output_off_mode
                 self._set_channel_output(channel.channel, channel.output_enabled)
             self._update_output_readiness()
             self.status.emit(
@@ -5933,6 +6128,7 @@ class KeithleyPage(QWidget):
                     "the DUT; relay state is not confirmed.",
                 )
                 return
+            self._confirmed_output_off_modes[channel] = result.mode
             self._set_channel_output(channel, False)
             if (
                 result.mode == "high_impedance"

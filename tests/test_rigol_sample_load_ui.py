@@ -627,3 +627,257 @@ def test_estimate_rendered_and_readable(page, application, tmp_path, width, them
     assert page.output_off.isVisibleTo(page)
     assert page.grab().save(str(tmp_path / f"sample-estimate-{width}-{theme}-{waveform}.png"))
     page._controller.call.assert_not_called()
+
+
+def test_dual_voltmeters_track_dc_load_50_ac_and_standby(page):
+    meters = page.voltage_meters
+    assert meters.rigol_meter.active is True
+    assert meters.rigol_meter.high_v == pytest.approx(0.082)
+    assert meters.mtj_meter.active is False
+    assert meters.mtj_meter.readout_text == "—"
+
+    # Editing quick R_MTJ syncs bidirectionally with SampleLoadEstimateWidget.
+    meters.quick_resistance_edit.setText("114 ohm")
+    assert page.sample_load_estimate.resistance.text() == "114 ohm"
+    assert meters.mtj_meter.active is True
+    assert meters.rigol_meter.scale_v == pytest.approx(meters.mtj_meter.scale_v)
+    expected_highz_mtj = 0.082 * (114.0 / 164.0)
+    assert meters.mtj_meter.high_v == pytest.approx(expected_highz_mtj)
+    assert meters.mtj_meter.severity == "normal"
+
+    # LOAD 50 ohm with R_MTJ > 50 ohm amplifies MTJ voltage above Rigol's displayed V_set.
+    # Below the 100 mV channel limit it flags caution; exceeding the limit escalates to danger.
+    page.offset.setText("40 mV")
+    page.load.setText("50")
+    assert meters.mtj_meter.high_v == pytest.approx(0.040 * 2.0 * (114.0 / 164.0))
+    assert meters.mtj_meter.high_v > meters.rigol_meter.high_v
+    assert meters.mtj_meter.severity == "caution"
+    assert "(> V_set)" in meters.ratio_badge.text()
+
+    page.offset.setText("82 mV")
+    assert meters.mtj_meter.high_v == pytest.approx(expected_highz_mtj * 2.0)
+    assert meters.mtj_meter.severity == "danger"
+
+    # Optional R_min / R_max populates the uncertainty band on the MTJ meter.
+    page.load.setText("HIGHZ")
+    page.sample_load_estimate.minimum.setText("108 ohm")
+    page.sample_load_estimate.maximum.setText("120 ohm")
+    assert meters.mtj_meter.band_range_v is not None
+    lo_b, hi_b = meters.mtj_meter.band_range_v
+    assert lo_b == pytest.approx(0.082 * (108.0 / 158.0))
+    assert hi_b == pytest.approx(0.082 * (120.0 / 170.0))
+
+    # AC waveform displays bipolar [low, high] spans on a shared scale.
+    page.waveform.setCurrentText("SIN")
+    page.vpp.setText("600 mV")
+    page.offset.setText("-100 mV")
+    assert meters.rigol_meter.low_v == pytest.approx(-0.4)
+    assert meters.rigol_meter.high_v == pytest.approx(0.2)
+    assert meters.mtj_meter.low_v == pytest.approx(-0.4 * (114.0 / 164.0))
+    assert meters.mtj_meter.high_v == pytest.approx(0.2 * (114.0 / 164.0))
+    assert meters.rigol_meter.scale_v == pytest.approx(meters.mtj_meter.scale_v)
+
+    # Channel switching syncs quick R_MTJ per channel.
+    page.channel.setCurrentText("2")
+    assert meters.quick_resistance_edit.text() == ""
+    assert meters.mtj_meter.active is False
+    page.channel.setCurrentText("1")
+    assert meters.quick_resistance_edit.text() == "114 ohm"
+    assert meters.mtj_meter.active is True
+
+    # Invalid voltage and unsupported modes cleanly enter standby.
+    page.offset.setText("bad")
+    assert meters.rigol_meter.active is False
+    assert meters.mtj_meter.active is False
+    page.offset.setText("0 mV")
+    assert meters.mtj_meter.active is True
+    page.mod_enabled.setChecked(True)
+    assert meters.rigol_meter.active is True
+    assert meters.mtj_meter.active is False
+    page._controller.call.assert_not_called()
+
+
+def test_mini_inverse_calculator_computes_required_rigol_vset_read_only(page):
+    page._device_state_changed("output_on")
+    page._set_rigol_channel_output(1, True)
+    page.set_live_control_enabled(True)
+    before = page._station_settings.model_dump()
+    live_spy = QSignalSpy(page.quick_setpoint_requested)
+    calc_spy = QSignalSpy(page.calculator_requested)
+    page._controller.reset_mock()
+
+    widget = page.sample_load_estimate
+    page.voltage_meters.quick_resistance_edit.setText("114 ohm")
+    widget.minimum.setText("108 ohm")
+    widget.maximum.setText("120 ohm")
+    widget.target_mtj_voltage.setText("670 mV")
+    for field in (page.voltage_meters.quick_resistance_edit, widget.target_mtj_voltage):
+        field.editingFinished.emit()
+        field.returnPressed.emit()
+
+    assert widget.inverse_rigol_voltage_v == pytest.approx(0.67 * (164.0 / 114.0))
+    assert widget.inverse_rigol_range_v is not None
+    assert widget.inverse_rigol_range_v[0] == pytest.approx(0.67 * (170.0 / 120.0))
+    assert widget.inverse_rigol_range_v[1] == pytest.approx(0.67 * (158.0 / 108.0))
+    assert "mV" in widget.required_rigol_setting.text()
+
+    page.load.setText("50")
+    assert widget.inverse_rigol_voltage_v == pytest.approx(0.67 * (164.0 / (2.0 * 114.0)))
+
+    # Invalid target voltage reports inline without breaking forward estimate.
+    widget.target_mtj_voltage.setText("670")
+    assert widget.inverse_rigol_voltage_v is None
+    assert "Invalid target" in widget.required_rigol_setting.text()
+    assert widget.estimate is not None
+
+    page.voltage_meters.open_calculator_button.click()
+    assert calc_spy.count() == 1
+    assert live_spy.count() == 0
+    assert page._station_settings.model_dump() == before
+    page._controller.call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("width", "theme", "waveform", "load"),
+    [
+        (1360, "light", "DC", "HIGHZ"),
+        (1360, "light", "DC", "50"),
+        (1360, "dark", "SIN", "HIGHZ"),
+        (980, "dark", "DC", "HIGHZ"),
+    ],
+)
+def test_dual_voltmeters_render_and_fit_desktop_and_narrow(
+    page, application, tmp_path, width, theme, waveform, load
+):
+    apply_application_theme(application, theme)
+    page.voltage_meters.apply_theme(theme)
+    page.load.setText(load)
+    page.waveform.setCurrentText(waveform)
+    if waveform == "DC":
+        page.offset.setText("844 mV" if load == "HIGHZ" else "422 mV")
+    else:
+        page.vpp.setText("800 mV")
+        page.offset.setText("100 mV")
+    page.voltage_meters.quick_resistance_edit.setText("114 ohm")
+    page.sample_load_estimate.minimum.setText("108 ohm")
+    page.sample_load_estimate.maximum.setText("120 ohm")
+    page.resize(width, 880)
+    page.show()
+    application.processEvents()
+
+    meters = page.voltage_meters
+    assert page.width() == width
+    assert meters.isVisibleTo(page)
+    assert meters.rigol_meter.isVisibleTo(page)
+    assert meters.mtj_meter.isVisibleTo(page)
+    assert meters.rigol_meter.width() >= 120 and meters.rigol_meter.height() >= 136
+    assert meters.mtj_meter.width() >= 120 and meters.mtj_meter.height() >= 136
+    rigol_geo = meters.rigol_meter.geometry()
+    mtj_geo = meters.mtj_meter.geometry()
+    assert not rigol_geo.intersects(mtj_geo)
+    assert page.preview_plot.height() >= 130
+    assert page.output_off.isVisibleTo(page)
+    assert page.grab().save(str(tmp_path / f"rigol-meters-{width}-{theme}-{waveform}-{load}.png"))
+    page._controller.call.assert_not_called()
+
+
+def test_voltmeters_use_known_rigol_and_mtj_bounds_and_sync_measured_curve(page):
+    from app.devices.rigol_dg1000z.mtj_calculator import (
+        ActiveMtjLoadModel,
+        ConstantResistanceModel,
+        ReferenceCurvePass,
+        ReferencePoint,
+        compute_resistance_stats,
+    )
+
+    # Set Rigol CH1 limit to [-1 V .. +1 V] like the live hardware station.
+    raw = page._station_settings.model_dump(mode="python")
+    raw["devices"]["rigol"]["safety"]["channels"]["1"]["lab_limits"]["combined_voltage_limit"] = "1 V"
+    page.set_settings(StationSettings.model_validate(raw))
+    page.waveform.setCurrentText("DC")
+    page.load.setText("HIGHZ")
+    page.offset.setText("302 mV")
+
+    # Rigol voltmeter automatically uses the known [-1 V .. +1 V] channel bounds (no arbitrary 500 mV zoom).
+    meters = page.voltage_meters
+    assert meters.rigol_meter.scale_v == pytest.approx(1.0)
+    assert meters.rigol_meter.severity == "normal"
+
+    # Exceeding configured Rigol bounds expands scale cleanly and signals danger.
+    page.offset.setText("1500 mV")
+    assert meters.rigol_meter.scale_v > 1.0
+    assert meters.rigol_meter.severity == "danger"
+    page.offset.setText("302 mV")
+    assert meters.rigol_meter.scale_v == pytest.approx(1.0)
+
+    # Syncing a measured nonlinear Keithley curve + ±670 mV MTJ bounds from Load Calculator
+    # drives BOTH the voltmeters and SampleLoadEstimateWidget automatically (zero hardware calls).
+    pts = (
+        ReferencePoint(0, -5.0e-3, -550e-3, 110.0, True),
+        ReferencePoint(1, 0.0, 0.0, None, False),
+        ReferencePoint(2, 5.0e-3, 600e-3, 120.0, True),  # V_oc = 600 + 250 = 850 mV
+    )
+    curve_pass = ReferenceCurvePass(1, "Pass 1", pts, compute_resistance_stats(pts))
+    active_curve = ActiveMtjLoadModel(
+        model=curve_pass,
+        source_kind="measured_sweep",
+        label="#3 · KB -71 mA · MOKE -75.1 mV",
+        channel=1,
+        mtj_min_v=-0.67,
+        mtj_max_v=0.67,
+        nominal_resistance_ohm=115.0,
+        min_resistance_ohm=110.0,
+        max_resistance_ohm=120.0,
+    )
+    spy = QSignalSpy(page.quick_setpoint_requested)
+    page.set_calculator_load_model(active_curve)
+
+    assert meters.rigol_meter.scale_v == pytest.approx(1.0)
+    assert meters.mtj_meter.scale_v == pytest.approx(0.67)
+    assert meters.mtj_meter.active is True
+    # At V_set = 302 mV on positive branch (R = 120 ohm): V_MTJ = 302 * 120 / 170 = 213.18 mV
+    assert meters.mtj_meter.high_v == pytest.approx(0.302 * (120.0 / 170.0), rel=1e-4)
+    assert meters.mtj_meter.severity == "normal"
+    assert not page.sample_load_estimate.linked_model_bar.isHidden()
+    assert not meters.unlink_button.isHidden()
+    assert meters.quick_resistance_edit.isHidden()
+    assert "Synced:" in meters.summary_label.text()
+
+    # Inverse target calculation also solves directly on the linked measured curve.
+    page.sample_load_estimate.target_mtj_voltage.setText("600 mV")
+    assert page.sample_load_estimate.inverse_rigol_voltage_v == pytest.approx(0.85, rel=1e-4)
+
+    # Stepping to 1000 mV extrapolates beyond the 850 mV measured curve and crosses +670 mV MTJ bound!
+    page.offset.setText("1000 mV")
+    assert page.sample_load_estimate.last_extrapolated is True
+    assert meters.mtj_meter.high_v > 0.67
+    assert meters.mtj_meter.scale_v > 0.67
+    assert meters.mtj_meter.severity == "danger"
+    assert "extrap." in meters.mtj_meter.subtitle_text
+
+    # Unlinking ("Manual R") restores editable manual resistance cleanly.
+    meters.unlink_button.click()
+    assert page.sample_load_estimate.linked_model is None
+    assert not meters.quick_resistance_edit.isHidden()
+    assert meters.unlink_button.isHidden()
+
+    # Syncing a Fixed R model from Load Calculator auto-populates R / min / max + MTJ bounds.
+    fixed_model = ActiveMtjLoadModel(
+        model=ConstantResistanceModel(114.0, 108.0, 120.0),
+        source_kind="fixed_r",
+        label="Fixed R · 114 Ω",
+        channel=1,
+        mtj_min_v=-0.67,
+        mtj_max_v=0.67,
+        nominal_resistance_ohm=114.0,
+        min_resistance_ohm=108.0,
+        max_resistance_ohm=120.0,
+    )
+    page.offset.setText("302 mV")
+    page.set_calculator_load_model(fixed_model)
+    assert "114" in page.sample_load_estimate.resistance.text()
+    assert "108" in page.sample_load_estimate.minimum.text()
+    assert "120" in page.sample_load_estimate.maximum.text()
+    assert meters.mtj_meter.scale_v == pytest.approx(0.67)
+    assert spy.count() == 0
+    page._controller.call.assert_not_called()

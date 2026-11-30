@@ -52,6 +52,7 @@ class RunSummary:
     sample_description: str | None = None
     sample_tags: tuple[str, ...] = ()
     sample_cell_notes: str | None = None
+    schema: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +64,7 @@ class RunDetail:
     capabilities: dict[str, Any]
     operator_context: dict[str, Any]
     simulation_metadata: dict[str, Any]
-    events: tuple["StoredEvent", ...]
+    events: tuple[StoredEvent, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +322,10 @@ class Hdf5RunReader:
             try:
                 summaries.append(Hdf5RunReader.summary(path))
             except ExecutionError:
+                session_summary = Hdf5RunReader._spectrogram_session_summary(path)
+                if session_summary is not None:
+                    summaries.append(session_summary)
+                    continue
                 try:
                     from app.storage.thatec_reader import ThatecRunReader
 
@@ -360,6 +365,36 @@ class Hdf5RunReader:
         return tuple(summaries)
 
     @staticmethod
+    def _spectrogram_session_summary(path: Path) -> RunSummary | None:
+        from app.storage.spectrogram_session_store import inspect_spectrogram_session_summary
+
+        session = inspect_spectrogram_session_summary(path)
+        if session is None:
+            return None
+        return RunSummary(
+            path=path,
+            created_at_utc=session.created_at_utc
+            or Hdf5RunReader._extract_timestamp(path, None),
+            status=session.status,
+            point_count=session.frame_count,
+            spectrum_count=session.frame_count,
+            plan_sha256=None,
+            application_version=session.application_version,
+            operator=session.operator,
+            sample_id=session.sample_id,
+            sample_name=session.sample_name,
+            sample_row=session.sample_row,
+            sample_col=session.sample_col,
+            sample_coordinate_label=session.sample_coordinate_label,
+            sample_row_label=session.sample_row_label,
+            sample_col_label=session.sample_col_label,
+            sample_description=session.sample_description,
+            sample_tags=session.sample_tags,
+            sample_cell_notes=session.sample_cell_notes,
+            schema=session.schema,
+        )
+
+    @staticmethod
     def _extract_operator(run: Any) -> str | None:
         if run is None or not hasattr(run, "attrs"):
             return None
@@ -373,8 +408,8 @@ class Hdf5RunReader:
                     username = ctx.get("username")
                     if username:
                         return str(username)
-            except Exception:
-                pass
+            except (ExecutionError, OSError, KeyError, TypeError, ValueError):
+                return None
         return None
 
     @staticmethod
@@ -390,10 +425,11 @@ class Hdf5RunReader:
             if date_part.isdigit() and time_part.isdigit():
                 return f"{date_part[:4]}-{date_part[4:6]}-{date_part[6:8]}T{time_part[:2]}:{time_part[2:4]}:{time_part[4:6]}Z"
         try:
-            from datetime import datetime, timezone
+            from datetime import UTC, datetime
+
             mtime = path.stat().st_mtime
-            return datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except Exception:
+            return datetime.fromtimestamp(mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, OverflowError, ValueError):
             return None
 
     @staticmethod
@@ -816,10 +852,12 @@ class Hdf5RunReader:
     def reference_sweep(path: str | Path, index: int, sweep: int) -> StoredReference:
         """Read one linked raw repeat, retaining its collection and source identity."""
         from datetime import UTC, datetime
-        from .recipe_spectrum_store import read_recipe_sweep
-        from .reference_transaction import require_committed_reference
+
         from app.domain.spectrum_correction import SpectrumFrameRole
         from app.spectrum.processing import frequency_grids_match
+
+        from .recipe_spectrum_store import read_recipe_sweep
+        from .reference_transaction import require_committed_reference
 
         if type(index) is not int or index < 0 or type(sweep) is not int or sweep < 0:
             raise ExecutionError("Reference and repeat indices must be nonnegative integers.")
@@ -890,7 +928,7 @@ class Hdf5RunReader:
         try:
             metadata = json.loads(source)
             if not isinstance(metadata, dict):
-                raise ValueError("Expected an acquisition metadata object.")
+                raise TypeError("Expected an acquisition metadata object.")
             fingerprint = metadata.get("configuration_fingerprint")
             if fingerprint is not None and (not isinstance(fingerprint, str) or not fingerprint):
                 raise ValueError("Invalid analyzer configuration fingerprint.")
@@ -1018,16 +1056,16 @@ class Hdf5RunReader:
             return ()
         try:
             parsed = json.loads(text)
-            if isinstance(parsed, (list, tuple)):
-                return tuple(str(x) for x in parsed if str(x).strip())
-        except Exception:
-            pass
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, (list, tuple)):
+            return tuple(str(x) for x in parsed if str(x).strip())
         return tuple(p.strip() for p in text.split(",") if p.strip())
 
     @staticmethod
     def _numeric_names(group: Any) -> tuple[str, ...]:
         names: list[tuple[int, str]] = []
-        for name in group.keys():
+        for name in group:
             try:
                 names.append((int(name), str(name)))
             except ValueError:

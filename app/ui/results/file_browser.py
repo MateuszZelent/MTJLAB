@@ -39,7 +39,15 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 
-from app.storage import Hdf5RunReader, RunSummary, ThatecRunReader
+from app.domain.errors import ExecutionError
+from app.storage import (
+    CONTINUOUS_LOG_SCHEMA,
+    QUICKSAVE_SCHEMA,
+    Hdf5RunReader,
+    RunSummary,
+    ThatecRunReader,
+    inspect_spectrogram_session_summary,
+)
 from app.storage.filesystem_paths import native_path
 from app.ui.design_system import tokens_for
 from app.ui.dialogs import StationFileDialog as QFileDialog
@@ -57,6 +65,19 @@ _BUNDLE_DIR_RE = re.compile(
     r"^([1-9][0-9]*)_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:_(.*))?$"
 )
 _RESUMABLE_STATES = frozenset({"aborted", "faulted", "incomplete"})
+_SPECTROGRAM_SESSION_SCHEMAS = frozenset({QUICKSAVE_SCHEMA, CONTINUOUS_LOG_SCHEMA})
+
+
+def _is_spectrogram_session(summary: RunSummary) -> bool:
+    return summary.schema in _SPECTROGRAM_SESSION_SCHEMAS
+
+
+def _spectrogram_session_label(schema: str | None) -> str | None:
+    if schema == QUICKSAVE_SCHEMA:
+        return "Spectrogram QuickSave"
+    if schema == CONTINUOUS_LOG_SCHEMA:
+        return "Continuous Spectrogram Log"
+    return None
 _SECTION_RANKS = {
     "measurements": 0,
     "sweeps": 1,
@@ -109,16 +130,41 @@ def _read_catalogue(directory, catalogue, *, cancelled=lambda: False):
 
 
 def _read_file_summary(target):
+    target_path = Path(target)
     try:
-        return Hdf5RunReader.summary(target)
-    except Exception:
+        return Hdf5RunReader.summary(target_path)
+    except (ExecutionError, OSError, KeyError, ValueError, TypeError):
+        session = inspect_spectrogram_session_summary(target_path)
+        if session is not None:
+            return RunSummary(
+                path=target_path,
+                created_at_utc=session.created_at_utc
+                or Hdf5RunReader._extract_timestamp(target_path, None),
+                status=session.status,
+                point_count=session.frame_count,
+                spectrum_count=session.frame_count,
+                plan_sha256=None,
+                application_version=session.application_version,
+                operator=session.operator,
+                sample_id=session.sample_id,
+                sample_name=session.sample_name,
+                sample_row=session.sample_row,
+                sample_col=session.sample_col,
+                sample_coordinate_label=session.sample_coordinate_label,
+                sample_row_label=session.sample_row_label,
+                sample_col_label=session.sample_col_label,
+                sample_description=session.sample_description,
+                sample_tags=session.sample_tags,
+                sample_cell_notes=session.sample_cell_notes,
+                schema=session.schema,
+            )
         try:
-            run = ThatecRunReader.describe(target)
-        except Exception:
+            run = ThatecRunReader.describe(target_path)
+        except (ExecutionError, OSError, KeyError, ValueError, TypeError):
             run = None
         return RunSummary(
-            target,
-            Hdf5RunReader._extract_timestamp(target, None),
+            target_path,
+            Hdf5RunReader._extract_timestamp(target_path, None),
             "THATEC" if run else "unreadable",
             max((r.shape[0] for r in run.rows.values() if r.shape), default=0) if run else 0,
             sum(len(r.shape) >= 2 for r in run.rows.values()) if run else 0,
@@ -193,7 +239,7 @@ def format_timestamp(iso_str: str | None) -> str:
         cleaned = iso_str.replace("Z", "+00:00")
         dt = datetime.fromisoformat(cleaned)
         return dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
+    except (ValueError, TypeError):
         return iso_str[:16].replace("T", " ")
 
 
@@ -215,7 +261,7 @@ def categorize_date(iso_str: str | None, now_utc: datetime) -> str:
         if diff_days <= 30:
             return "This month"
         return "Older"
-    except Exception:
+    except (ValueError, TypeError):
         return "Older"
 
 
@@ -257,13 +303,31 @@ class ResultFileItem(QTreeWidgetItem):
         self.setData(COL_FILE, Qt.ItemDataRole.UserRole, str(summary.path))
         self.setData(COL_DATE, Qt.ItemDataRole.UserRole, str(summary.path))
         self.setForeground(COL_STATE, _status_brush(summary.status))
-        self.setToolTip(COL_FILE, str(summary.path.absolute()))
-        self.setToolTip(COL_DATE, f"Recorded (UTC): {summary.created_at_utc or 'Unknown'}")
-        self.setToolTip(
-            COL_STATE,
-            f"State: {summary.status}\nOperator: {summary.operator or 'Unknown'}\n"
-            f"Spectra: {summary.spectrum_count}\nCheckpoints: {summary.point_count}",
-        )
+        session_label = _spectrogram_session_label(summary.schema)
+        if summary.schema == QUICKSAVE_SCHEMA:
+            self.setIcon(COL_FILE, FluentIcon.PHOTO.icon())
+        elif summary.schema == CONTINUOUS_LOG_SCHEMA:
+            self.setIcon(COL_FILE, FluentIcon.HISTORY.icon())
+        if session_label is not None:
+            self.setToolTip(COL_FILE, f"{session_label}\n{summary.path.absolute()}")
+            self.setToolTip(COL_DATE, f"Recorded (UTC): {summary.created_at_utc or 'Unknown'}")
+            frame_label = (
+                "Committed frames" if summary.schema == CONTINUOUS_LOG_SCHEMA else "Frames"
+            )
+            self.setToolTip(
+                COL_STATE,
+                f"Type: {session_label}\nState: {summary.status}\n"
+                f"Operator: {summary.operator or 'Unknown'}\n"
+                f"{frame_label}: {summary.spectrum_count}",
+            )
+        else:
+            self.setToolTip(COL_FILE, str(summary.path.absolute()))
+            self.setToolTip(COL_DATE, f"Recorded (UTC): {summary.created_at_utc or 'Unknown'}")
+            self.setToolTip(
+                COL_STATE,
+                f"State: {summary.status}\nOperator: {summary.operator or 'Unknown'}\n"
+                f"Spectra: {summary.spectrum_count}\nCheckpoints: {summary.point_count}",
+            )
 
     def __lt__(self, other: QTreeWidgetItem) -> bool:
         if not isinstance(other, ResultFileItem):
@@ -600,7 +664,7 @@ class FileBrowserPanel(QWidget):
         header.setSectionResizeMode(COL_SPECTRA, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(COL_POINTS, QHeaderView.ResizeMode.Interactive)
 
-        self.runs.setColumnWidth(COL_FILE, 178 if catalogue_tree else 178)
+        self.runs.setColumnWidth(COL_FILE, 178)
         self.runs.setColumnWidth(COL_DATE, 108)
         self.runs.setColumnWidth(COL_STATE, 74)
         self.runs.setColumnWidth(COL_OPERATOR, 90)
@@ -973,19 +1037,24 @@ class FileBrowserPanel(QWidget):
         filtered: list[RunSummary] = []
         for s in self._all_summaries:
             is_post = self._is_postprocessing_path(s.path)
-            if scope == "sweeps" and is_post:
+            is_spectrogram = _is_spectrogram_session(s)
+            if scope == "sweeps" and (is_post or is_spectrogram):
                 continue
             if scope == "postprocessing" and not is_post:
                 continue
-            if scope == "resumable" and s.status.casefold() not in _RESUMABLE_STATES:
+            if scope == "resumable" and (
+                s.status.casefold() not in _RESUMABLE_STATES or is_post or is_spectrogram
+            ):
                 continue
 
             formatted_date = format_timestamp(s.created_at_utc)
             if query:
+                session_label = _spectrogram_session_label(s.schema) or ""
                 searchable = (
                     f"{s.path.name} {s.path.parent.name} {s.status} {s.operator or ''} {formatted_date} "
                     f"{s.sample_id or ''} {s.sample_name or ''} {s.sample_row or ''} "
-                    f"{s.sample_col or ''} {s.sample_coordinate_label or ''}"
+                    f"{s.sample_col or ''} {s.sample_coordinate_label or ''} "
+                    f"{s.schema or ''} {session_label}"
                 ).casefold()
                 if query not in searchable:
                     continue
@@ -1344,9 +1413,11 @@ class FileBrowserPanel(QWidget):
                     format_timestamp(summary.created_at_utc),
                     display_name=full_parts[-1],
                 )
+                session_label = _spectrogram_session_label(summary.schema)
+                prefix = f"{session_label}\n" if session_label is not None else ""
                 leaf.setToolTip(
                     COL_FILE,
-                    f"Relative path: {Path(*full_parts)}\nAbsolute path: {summary.path.absolute()}",
+                    f"{prefix}Relative path: {Path(*full_parts)}\nAbsolute path: {summary.path.absolute()}",
                 )
                 if isinstance(parent, TreeWidget):
                     self.runs.addTopLevelItem(leaf)

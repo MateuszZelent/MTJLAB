@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pyqtgraph as pg
 from app.ui.widgets.plot_ownership import create_plot_widget
@@ -21,8 +21,10 @@ from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, CheckBox, ComboB
 from app.ui.dialogs import StationDialog
 
 from app.devices.moke_box.models import MokeHallVoltageReading
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.errors import ConfigurationError
+from app.domain.manual_metadata import DeviceStateSnapshot, ManualMetadataValue
 from app.domain.quantities import (
+    DIMENSION_MAGNETIC_FIELD,
     DIMENSION_TIME,
     DIMENSION_VOLTAGE,
     parse_quantity,
@@ -155,6 +157,7 @@ class MokeBoxPage(QWidget):
         self._last_vouts: dict[int, float] = {}
         self._vout_recorded_at: dict[int, datetime] = {}
         self._metadata_hall_reading: MokeHallVoltageReading | None = None
+        self._device_state_value = "disconnected"
         self.field_values: dict[str, QLabel] = {}
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(1_000)
@@ -705,10 +708,26 @@ class MokeBoxPage(QWidget):
         if self._hall_live_window is not None:
             self._hall_live_window.set_reading(result)
 
+    def _confirmed_vouts_for_metadata(self) -> dict[int, float]:
+        """Return confirmed DAC voltages from page readbacks and connected workflow."""
+
+        merged: dict[int, float] = dict(self._last_vouts)
+        workflow = getattr(self, "field_workflow", None)
+        if workflow is not None and bool(getattr(workflow, "_connected", False)):
+            for channel, voltage in workflow.confirmed_voltages.items():
+                if (
+                    int(channel) not in merged
+                    and not isinstance(voltage, bool)
+                    and math.isfinite(float(voltage))
+                ):
+                    merged[int(channel)] = float(voltage)
+        return merged
+
     def manual_metadata_values(self) -> tuple[ManualMetadataValue, ...]:
-        """Return the latest confirmed MOKE Hall and VOUT values."""
+        """Return the latest confirmed MOKE Hall, VOUT, and calibrated field values."""
 
         values: list[ManualMetadataValue] = []
+        seen_keys: set[str] = set()
 
         def add(
             key: str,
@@ -720,8 +739,13 @@ class MokeBoxPage(QWidget):
             dimension: str | None,
             recorded_at_utc: datetime | None,
         ) -> None:
-            if not math.isfinite(float(value)):
+            if (
+                key in seen_keys
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
                 return
+            seen_keys.add(key)
             values.append(
                 ManualMetadataValue(
                     key=key,
@@ -735,7 +759,8 @@ class MokeBoxPage(QWidget):
                 )
             )
 
-        for channel, value in sorted(self._last_vouts.items()):
+        merged_vouts = self._confirmed_vouts_for_metadata()
+        for channel, value in sorted(merged_vouts.items()):
             add(
                 f"moke_box.vout.{channel}_v",
                 f"MOKE VOUT {channel}",
@@ -745,6 +770,44 @@ class MokeBoxPage(QWidget):
                 source="MOKE VOUT readback received by application",
                 recorded_at_utc=self._vout_recorded_at.get(channel),
             )
+        workflow = getattr(self, "field_workflow", None)
+        control_profile = getattr(workflow, "_profile", None) if workflow is not None else None
+        active_model = getattr(workflow, "_active_model", None) if workflow is not None else None
+        if (
+            control_profile is not None
+            and active_model is not None
+            and control_profile.channel in merged_vouts
+        ):
+            coil_voltage = merged_vouts[control_profile.channel]
+            coil_recorded_at = self._vout_recorded_at.get(control_profile.channel)
+            try:
+                ascending_t = active_model.ascending.estimate(coil_voltage)
+            except (ConfigurationError, ValueError):
+                ascending_t = None
+            if ascending_t is not None:
+                add(
+                    "moke_box.field_ascending_estimate_t",
+                    "MOKE · calibrated field (ascending)",
+                    "T",
+                    ascending_t,
+                    dimension=DIMENSION_MAGNETIC_FIELD,
+                    source="calibrated estimate from confirmed MOKE coil voltage",
+                    recorded_at_utc=coil_recorded_at,
+                )
+            try:
+                descending_t = active_model.descending.estimate(coil_voltage)
+            except (ConfigurationError, ValueError):
+                descending_t = None
+            if descending_t is not None:
+                add(
+                    "moke_box.field_descending_estimate_t",
+                    "MOKE · calibrated field (descending)",
+                    "T",
+                    descending_t,
+                    dimension=DIMENSION_MAGNETIC_FIELD,
+                    source="calibrated estimate from confirmed MOKE coil voltage",
+                    recorded_at_utc=coil_recorded_at,
+                )
         if self._metadata_hall_reading is not None:
             reading = self._metadata_hall_reading
             add(
@@ -766,6 +829,96 @@ class MokeBoxPage(QWidget):
                 recorded_at_utc=reading.timestamp_utc,
             )
         return tuple(values)
+
+    def station_state_snapshot(
+        self,
+        *,
+        idn: str = "",
+        connection_state: str | None = None,
+    ) -> DeviceStateSnapshot:
+        """Return a non-blocking cached snapshot of MOKE Box settings and readbacks."""
+
+        state = (
+            (connection_state or self._device_state_value or "disconnected")
+            .strip()
+            .lower()
+            .replace(" ", "_")
+        )
+        numeric_values = list(self.manual_metadata_values())
+        reading = self._metadata_hall_reading
+        if reading is not None and not isinstance(reading.samples, bool) and reading.samples > 0:
+            numeric_values.append(
+                ManualMetadataValue(
+                    key="moke_box.hall1.samples_count",
+                    device="MOKE Box",
+                    label="MOKE Hall 1 · sample count",
+                    dimension=None,
+                    unit="count",
+                    value_si=float(reading.samples),
+                    source="last confirmed MOKE Hall readback",
+                    recorded_at_utc=reading.timestamp_utc,
+                )
+            )
+        profile_settings = self._settings.moke_box
+        workflow = getattr(self, "field_workflow", None)
+        control_profile = getattr(workflow, "_profile", None) if workflow is not None else None
+        active_model = getattr(workflow, "_active_model", None) if workflow is not None else None
+        merged_vouts = self._confirmed_vouts_for_metadata()
+        coil_channel = int(control_profile.channel) if control_profile is not None else None
+        coil_polarity: str | None = None
+        if coil_channel is not None and coil_channel in merged_vouts:
+            coil_voltage = merged_vouts[coil_channel]
+            if abs(coil_voltage) <= 1e-12:
+                coil_polarity = "zero"
+            elif coil_voltage > 0:
+                coil_polarity = "positive"
+            else:
+                coil_polarity = "negative"
+        hall1_raw_code_hex: str | None = None
+        if reading is not None and reading.raw_codes:
+            hall1_raw_code_hex = f"0x{reading.raw_codes[0]:06X}"
+        simulation_flag = (
+            bool(control_profile.simulation)
+            if control_profile is not None
+            else bool(getattr(workflow, "_simulation", False))
+        )
+        attributes: dict[str, str | bool | int | float | None] = {
+            "endpoint": str(profile_settings.endpoint or ""),
+            "allow_vout_control": bool(profile_settings.allow_vout_control),
+            "control_profile_active": control_profile is not None,
+            "coil_channel": coil_channel,
+            "kepco_mode": str(control_profile.kepco_mode) if control_profile is not None else None,
+            "binding_id": str(control_profile.binding_id) if control_profile is not None else None,
+            "profile_min_v": (
+                float(control_profile.minimum_v) if control_profile is not None else None
+            ),
+            "profile_max_v": (
+                float(control_profile.maximum_v) if control_profile is not None else None
+            ),
+            "calibration_active": active_model is not None,
+            "calibration_id": (
+                str(active_model.calibration_id) if active_model is not None else None
+            ),
+            "calibration_probe_id": (
+                str(active_model.context.probe_id) if active_model is not None else None
+            ),
+            "calibration_created_utc": (
+                str(active_model.created_utc) if active_model is not None else None
+            ),
+            "coil_polarity": coil_polarity,
+            "hall1_raw_code_hex": hall1_raw_code_hex,
+            "live_hall_active": bool(self.live_hall.isChecked()),
+            "simulation": simulation_flag,
+        }
+        return DeviceStateSnapshot(
+            device_id="moke_box",
+            device_label="MOKE Box",
+            connection_state=state,
+            captured_at_utc=datetime.now(UTC),
+            idn=idn,
+            numeric_values=tuple(numeric_values),
+            attributes=attributes,
+        )
 
     def apply_execution_event(
         self,
@@ -878,6 +1031,7 @@ class MokeBoxPage(QWidget):
 
     def _state_changed(self, state: str) -> None:
         state = state.lower()
+        self._device_state_value = state
         available = state == "verified" or (
             state == "unknown" and self.field_workflow._connected and not self.field_workflow.busy
         )

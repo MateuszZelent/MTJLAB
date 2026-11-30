@@ -133,6 +133,72 @@ def test_measured_curve_rejects_extrapolation_fail_closed() -> None:
     with pytest.raises(CalculatorRangeError) as exc_info:
         solve_dc_point(curve_pass, input_key="setting", target_si=2.0, output_load="HIGHZ")
     assert exc_info.value.max_value_si < 1.0
+    assert exc_info.value.requested_si == pytest.approx(2.0)
+    # Must format human engineering units (mV/V), never raw "SI"
+    assert " SI" not in str(exc_info.value)
+    assert "V" in str(exc_info.value)
+
+
+def test_measured_curve_boundary_extrapolation_continuous_and_roundtrip() -> None:
+    curve_pass = _keithley_a_sample_pass()
+    # Upper endpoint: I = 5.09481 mA, V = 589.21 mV, R_edge = 589.21 / 5.09481 = 115.64906 ohm
+    r_hi = 589.21 / 5.09481
+    expected_oc_edge = 589.21e-3 + 50.0 * 5.09481e-3
+
+    # Just above measured upper endpoint: continuous with zero jump
+    near = solve_dc_point(
+        curve_pass,
+        input_key="setting",
+        target_si=expected_oc_edge + 1e-6,
+        output_load="HIGHZ",
+        allow_extrapolation=True,
+    )
+    assert near.point.extrapolated is True
+    assert near.point.extrapolation_resistance_ohm == pytest.approx(r_hi, rel=1e-6)
+    assert near.point.mtj_voltage_v == pytest.approx(589.21e-3, abs=2e-6)
+    assert near.point.mtj_current_a == pytest.approx(5.09481e-3, abs=2e-8)
+
+    # Large user-entered value (1 V and 20 V) solves cleanly with warning, exact 50 ohm Thevenin, and round-trip
+    for v_set in (1.0, 20.0, -2.0):
+        res = solve_dc_point(
+            curve_pass,
+            input_key="setting",
+            target_si=v_set,
+            output_load="HIGHZ",
+            allow_extrapolation=True,
+        )
+        pt = res.point
+        assert pt.extrapolated is True
+        assert any("Extrapolated" in w for w in pt.warnings)
+        assert pt.mtj_voltage_v + 50.0 * pt.mtj_current_a == pytest.approx(v_set, rel=1e-9)
+        if abs(v_set) > 10.0:
+            assert pt.exceeds_hardware_oc_limit is True
+        back_v = solve_dc_point(
+            curve_pass,
+            input_key="voltage",
+            target_si=pt.mtj_voltage_v,
+            output_load="HIGHZ",
+            allow_extrapolation=True,
+        )
+        assert back_v.point.rigol_setpoint_v == pytest.approx(v_set, rel=1e-9)
+        back_i = solve_dc_point(
+            curve_pass,
+            input_key="current",
+            target_si=pt.mtj_current_a,
+            output_load="HIGHZ",
+            allow_extrapolation=True,
+        )
+        assert back_i.point.rigol_setpoint_v == pytest.approx(v_set, rel=1e-9)
+
+    # Waveform extrapolation computes real non-clamped peaks beyond the measured endpoints
+    req_ext = WaveformRequest(
+        waveform="SIN", high_v=2.0, low_v=-2.0, output_load="HIGHZ", frequency_hz=1_000.0
+    )
+    wf_res = solve_waveform(curve_pass, req_ext, allow_extrapolation=True)
+    assert wf_res.extrapolated is True
+    assert wf_res.nominal.mtj_voltage_max_v > 1.3
+    assert wf_res.nominal.mtj_voltage_min_v < -1.3
+    assert wf_res.nominal.mtj_current_rms_a > 7e-3
 
 
 def test_non_monotonic_switching_curve_flags_ambiguous_branches() -> None:

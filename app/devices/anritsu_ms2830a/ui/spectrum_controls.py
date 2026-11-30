@@ -340,26 +340,43 @@ class PlotRangeController(QObject):
         super().__init__(parent)
         self.view = view
         self.unit = unit
+        self.swapped = False
         self._fit = fit or view.autoRange
         self.fixed_ranges: dict[str, tuple[float, float]] = {}
         self._restoring = False
         view.sigRangeChanged.connect(self._range_changed)
 
+    def set_swapped(self, swapped: bool) -> None:
+        target = bool(swapped)
+        if target == self.swapped:
+            return
+        self.swapped = target
+        self.fixed_ranges.clear()
+        self.restore()
+        self.changed.emit()
+
     def set_unit(self, unit: str) -> None:
         if unit == self.unit:
             return
         self.unit = unit
-        self.fixed_ranges.pop("y", None)
+        self.fixed_ranges.pop("x" if self.swapped else "y", None)
         self.restore()
         self.changed.emit()
 
+    def _is_frequency_axis(self, axis: str) -> bool:
+        return (axis == "y") if self.swapped else (axis == "x")
+
     def apply(self, axis: str, lower: str, upper: str) -> None:
-        parser = (lambda text: parse_quantity(text, DIMENSION_FREQUENCY).si_value) if axis == "x" else (
-            lambda text: parse_plot_amplitude(text, self.unit))
+        is_freq = self._is_frequency_axis(axis)
+        parser = (
+            (lambda text: parse_quantity(text, DIMENSION_FREQUENCY).si_value)
+            if is_freq
+            else (lambda text: parse_plot_amplitude(text, self.unit))
+        )
         limits = parser(lower), parser(upper)
         if not all(math.isfinite(value) for value in limits) or limits[0] >= limits[1]:
             raise ValueError("Minimum must be smaller than maximum. The previous range is preserved.")
-        if axis == "x" and limits[0] < 0:
+        if is_freq and limits[0] < 0:
             raise ValueError("Frequency minimum must be non-negative.")
         self.fixed_ranges[axis] = limits
         self.restore()
@@ -422,9 +439,10 @@ class PlotScaleDialog(StationDialog):
         self.editors = {}
         self.apply_buttons = {}
         self.auto_buttons = {}
+        self.x_label = BodyLabel("Frequency [Hz]", surface)
         self.y_label = BodyLabel(surface)
         for row, axis in enumerate(("x", "y"), 1):
-            label = BodyLabel("Frequency [Hz]", surface) if axis == "x" else self.y_label
+            label = self.x_label if axis == "x" else self.y_label
             grid.addWidget(label, row, 0)
             low, high = LineEdit(surface), LineEdit(surface)
             low.setMinimumWidth(120)
@@ -484,12 +502,22 @@ class PlotScaleDialog(StationDialog):
         self._sync()
 
     def _sync(self) -> None:
-        self.y_label.setText(f"Time [{self.controller.unit}]" if self._spectrogram else f"Amplitude [{self.controller.unit}]")
+        secondary = f"Time [{self.controller.unit}]" if self._spectrogram else f"Amplitude [{self.controller.unit}]"
+        if self.controller.swapped:
+            self.x_label.setText(secondary)
+            self.y_label.setText("Frequency [Hz]")
+        else:
+            self.x_label.setText("Frequency [Hz]")
+            self.y_label.setText(secondary)
         ranges = self.controller.view.viewRange()
         for index, axis in enumerate(("x", "y")):
             values = self.controller.fixed_ranges.get(axis, ranges[index])
-            formatter = (lambda value: format_quantity_auto(value, DIMENSION_FREQUENCY)) if axis == "x" else (
-                lambda value: format_plot_amplitude(value, self.controller.unit))
+            is_freq = (axis == "y") if self.controller.swapped else (axis == "x")
+            formatter = (
+                (lambda value: format_quantity_auto(value, DIMENSION_FREQUENCY))
+                if is_freq
+                else (lambda value: format_plot_amplitude(value, self.controller.unit))
+            )
             for editor, value in zip(self.editors[axis], values, strict=True):
                 editor.setText(formatter(value))
             self.auto_buttons[axis].setEnabled(axis in self.controller.fixed_ranges)

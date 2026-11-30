@@ -14,10 +14,10 @@ from PySide6.QtWidgets import QApplication
 
 from app.devices.rigol_dg1000z.ui.calculator_page import RigolLoadCalculatorPage
 from app.devices.rigol_dg1000z.ui.page import RigolConfigurationSnapshot
+from app.inventory.models import ActiveSampleTarget
 from app.security.access import AccessPolicy
 from app.ui.design_system import apply_application_theme
 from app.ui.dialogs import StationMessageBox
-from app.ui.results.file_browser import FileBrowserPanel
 from app.ui.shell.main_window import MainWindow
 from tests.helpers import simulation_settings
 
@@ -30,7 +30,11 @@ def qapp() -> QApplication:
     return QApplication.instance() or QApplication([])
 
 
-def _write_hdf5_slice(path: Path, kb_a: float, moke_v: float, r_ohm: float = 115.0) -> Path:
+def _write_hdf5_multi_slice(
+    path: Path,
+    slices: list[tuple[float, float, float, tuple[float, ...]]],
+) -> Path:
+    """Create a synthetic HDF5 sweep containing one or more (kb_a, moke_v, r_ohm, currents) slices."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as handle:
         run = handle.create_group("run")
@@ -38,39 +42,53 @@ def _write_hdf5_slice(path: Path, kb_a: float, moke_v: float, r_ohm: float = 115
         run.attrs["created_at_utc"] = "2026-11-25T10:00:00Z"
         run.attrs["sample_id"] = "S1"
         run.attrs["sample_name"] = "W1"
+        run.attrs["sample_row"] = "19"
+        run.attrs["sample_col"] = "7"
         run.attrs["sample_coordinate_label"] = "R19C7"
         pts = handle.create_group("points")
-        for idx, curr in enumerate((-2e-3, -1e-3, 0.0, 1e-3, 2e-3)):
-            grp = pts.create_group(str(idx))
-            grp.attrs["complete"] = True
-            grp.attrs["status"] = "ok"
-            grp.create_dataset(
-                "setpoints_json",
-                data=json.dumps(
-                    {
-                        "keithley.A.current": curr,
-                        "keithley.B.current": kb_a,
-                        "moke_box.vout0.voltage": moke_v,
-                    }
-                ),
-            )
-            grp.create_dataset(
-                "measurements_json",
-                data=json.dumps(
-                    {
-                        "keithley.A.current_a": curr,
-                        "keithley.A.voltage_v": curr * r_ohm,
-                        "keithley.A.resistance_ohm": r_ohm,
-                        "keithley.A.resistance_valid": float(abs(curr) > 1e-9),
-                        "keithley.A.compliance_detected": 0.0,
-                        "keithley.B.current_a": kb_a,
-                        "moke_box.vout_voltage_v": moke_v,
-                    }
-                ),
-            )
-            grp.create_dataset("metadata_json", data="{}")
-            grp.create_dataset("device_states_json", data="{}")
+        idx = 0
+        for kb_a, moke_v, r_ohm, currents in slices:
+            for curr in currents:
+                grp = pts.create_group(str(idx))
+                grp.attrs["complete"] = True
+                grp.attrs["status"] = "ok"
+                grp.create_dataset(
+                    "setpoints_json",
+                    data=json.dumps(
+                        {
+                            "keithley.A.current": curr,
+                            "keithley.B.current": kb_a,
+                            "moke_box.vout0.voltage": moke_v,
+                        }
+                    ),
+                )
+                grp.create_dataset(
+                    "measurements_json",
+                    data=json.dumps(
+                        {
+                            "keithley.A.current_a": curr,
+                            "keithley.A.voltage_v": curr * r_ohm,
+                            "keithley.A.resistance_ohm": r_ohm,
+                            "keithley.A.resistance_valid": float(abs(curr) > 1e-9),
+                            "keithley.A.compliance_detected": 0.0,
+                            "keithley.B.current_a": kb_a,
+                            "moke_box.vout_voltage_v": moke_v,
+                        }
+                    ),
+                )
+                grp.create_dataset("metadata_json", data="{}")
+                grp.create_dataset("device_states_json", data="{}")
+                idx += 1
     return path
+
+
+def _wait_idle(qapp: QApplication, page: RigolLoadCalculatorPage, timeout_steps: int = 300) -> None:
+    for _ in range(timeout_steps):
+        qapp.processEvents()
+        if not page.is_scanning:
+            break
+        QTest.qWait(15)
+    qapp.processEvents()
 
 
 def test_calculator_page_csv_dc_waveform_fixed_r_and_export(
@@ -103,15 +121,16 @@ def test_calculator_page_csv_dc_waveform_fixed_r_and_export(
     try:
         page.resize(1280, 820)
         page.show()
-        qapp.processEvents()
+        _wait_idle(qapp, page)
 
-        # Uses the exact shared Results FileBrowserPanel
-        assert isinstance(page.file_browser, FileBrowserPanel)
+        # Empty state card shown instead of blank 0..1 axes before any curve is selected
+        assert page.plot_area_stack.currentWidget() is page.plot_state_card
 
         # 1. Load real keithley-a.csv artifact
         assert page.load_csv_file(SAMPLE_SWEEP_CSV) is True
         qapp.processEvents()
         assert page.active_curve is not None
+        assert page.plot_area_stack.currentWidget() is page.plot_stack
         assert "54" in page.reference_summary_label.text()
         assert "-75" in page.reference_summary_label.text() or "−75" in page.reference_summary_label.text()
 
@@ -124,13 +143,28 @@ def test_calculator_page_csv_dc_waveform_fixed_r_and_export(
         assert page.last_dc_result is not None
         assert page.last_dc_result.point.mtj_voltage_v == pytest.approx(0.58921, abs=1e-3)
         assert page.last_dc_result.point.mtj_current_a == pytest.approx(5.0948e-3, abs=2e-5)
+        assert "Calculated" in page.calc_status_label.text()
 
-        # Out-of-range value fails closed with banner error (no extrapolation)
+        # Out-of-range value (e.g. 5 V) calculates via linear extrapolation with inline warning (NO error toast!)
         page.dc_value_edit.setText("5 V")
         qapp.processEvents()
-        assert page.last_dc_result is None
-        assert page.banner.last_severity == "error"
-        assert "outside" in page.banner.last_message.lower()
+        assert page.last_dc_result is not None
+        assert page.last_dc_result.point.extrapolated is True
+        assert page.last_dc_result.point.mtj_voltage_v > 3.0
+        assert page.kpi_voltage.value_label.text() != "—"
+        assert page.banner.last_severity != "error"
+        assert page._calc_status_kind == "warning"
+        assert "extrapolated" in page.calc_status_label.text().lower()
+        assert " SI)" not in page.calc_status_label.text()
+        assert " SI]" not in page.calc_status_label.text()
+        assert page.status_fit_button.isVisible() is True
+
+        # Clicking Fit to curve range snaps back inside the measured curve
+        page.status_fit_button.click()
+        qapp.processEvents()
+        assert page.last_dc_result is not None
+        assert page.last_dc_result.point.extrapolated is False
+        assert page.status_fit_button.isVisible() is False
 
         # 2. Import CH1 AC sine waveform from Rigol card
         assert page.import_from_rigol_channel(1) is True
@@ -195,30 +229,85 @@ def test_calculator_page_csv_dc_waveform_fixed_r_and_export(
         page.close()
 
 
-def test_calculator_page_results_browser_selects_moke_and_keithley_b_for_active_target(
+def test_calculator_sweep_database_one_click_load_and_unipolar_waveform_autofit(
     qapp: QApplication, tmp_path: Path
 ) -> None:
-    dut_dir = tmp_path / "W1" / "devices" / "R19C7" / "measurements" / "sweeps"
-    _write_hdf5_slice(dut_dir / "1_20261125T100000Z_s1" / "data.h5", kb_a=0.054, moke_v=-0.075, r_ohm=110.0)
-    _write_hdf5_slice(dut_dir / "2_20261125T100500Z_s2" / "data.h5", kb_a=0.020, moke_v=-0.010, r_ohm=122.0)
+    dut_dir = tmp_path / "W1" / "devices" / "R19C7"
+    sweep1_dir = dut_dir / "measurements" / "sweeps" / "1_20261125T100000Z_Bipolar_IV"
+    _write_hdf5_multi_slice(
+        sweep1_dir / "data.h5",
+        slices=[
+            (0.054, -0.075, 110.0, (-2e-3, -1e-3, 0.0, 1e-3, 2e-3)),
+            (0.020, -0.010, 122.0, (-2e-3, -1e-3, 0.0, 1e-3, 2e-3)),
+        ],
+    )
+    # Companion junk files MUST NEVER appear in the sweeps tree!
+    (sweep1_dir / "metadata.json").write_text("{}", encoding="utf-8")
+    (sweep1_dir / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    (sweep1_dir / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
 
+    # Second sweep: unipolar positive-only I-V (0 .. +0.7 V), matching the real user's screenshot!
+    sweep2_dir = dut_dir / "measurements" / "sweeps" / "2_20261126T110000Z_Positive_Only"
+    _write_hdf5_multi_slice(
+        sweep2_dir / "data.h5",
+        slices=[(-0.100, 0.0, 700.0, (1e-6, 0.25e-3, 0.5e-3, 0.75e-3, 0.95e-3))],
+    )
+
+    target = ActiveSampleTarget(sample_id="S1", sample_name="W1", row="19", col="7")
     page = RigolLoadCalculatorPage(
         settings=simulation_settings(),
-        initial_directory=dut_dir.parent.parent,
+        initial_directory=dut_dir,
         catalogue_root=tmp_path,
     )
     try:
         page.resize(1280, 820)
         page.show()
-        page.set_sample_context(dut_dir.parent.parent, tmp_path)
-        for _ in range(300):
-            qapp.processEvents()
-            if not page.is_scanning and page.kb_combo.count() == 2:
-                break
-            QTest.qWait(15)
+        page.set_sample_context(dut_dir, tmp_path, target=target, sample_directory=tmp_path / "W1")
+        _wait_idle(qapp, page)
+
+        # Clean sweep database lists ONLY the 2 logical sweeps (zero metadata.json / events.jsonl!)
+        assert len(page.sweep_entries) == 2
+        titles = [e.display_title for e in page.sweep_entries]
+        assert "#2 · Positive Only" in titles
+        assert "#1 · Bipolar IV" in titles
+        assert not any("metadata" in t.lower() or "events" in t.lower() for t in titles)
+
+        # Newest sweep (#2 Positive Only) auto-loaded in Active DUT scope;
+        # switching from DC Point -> Waveform (AC / Pulse) MUST auto-fit with ZERO error!
+        assert page.selected_sweep_entry is not None
+        assert page.selected_sweep_entry.display_title == "#2 · Positive Only"
+        page.set_signal_mode("waveform")
+        qapp.processEvents()
+        assert page.last_waveform_result is not None
+        assert page.banner.last_severity != "error"
+        assert "Calculated" in page.calc_status_label.text()
+
+        # Manually typing an out-of-range waveform extrapolates with inline warning + Fit button (no error!)
+        page.wf_offset_edit.setText("0 mV")
+        page.wf_vpp_edit.setText("200 mV")
+        qapp.processEvents()
+        assert page.last_waveform_result is not None
+        assert page.last_waveform_result.extrapolated is True
+        assert page.banner.last_severity != "error"
+        assert page._calc_status_kind == "warning"
+        assert " SI)" not in page.calc_status_label.text()
+        assert " SI]" not in page.calc_status_label.text()
+        assert page.status_fit_button.isVisible() is True
+
+        # Clicking Fit to curve range snaps back inside the measured curve
+        page.status_fit_button.click()
+        qapp.processEvents()
+        assert page.last_waveform_result is not None
+        assert page.last_waveform_result.extrapolated is False
+
+        # Click sweep #1 (#1 Bipolar IV) -> loads ONLY sweep #1's 2 MOKE / Keithley B slices!
+        entry_bipolar = next(e for e in page.sweep_entries if "Bipolar" in e.display_title)
+        page.select_sweep_entry(entry_bipolar)
+        _wait_idle(qapp, page)
+
+        assert page.processing_overlay.isVisible() is False
         assert page.kb_combo.count() == 2
 
-        # Select specific MOKE Box setting (-75 mV) -> filters Keithley B choices to 54 mA (110 ohm)
         target_moke_idx = next(
             i for i in range(page.moke_combo.count()) if "-75" in page.moke_combo.itemText(i)
         )
@@ -230,7 +319,6 @@ def test_calculator_page_results_browser_selects_moke_and_keithley_b_for_active_
         assert page.active_curve.resistance_stats is not None
         assert page.active_curve.resistance_stats.mean_ohm == pytest.approx(110.0)
 
-        # Switch to -10 mV MOKE setting -> switches to 20 mA (122 ohm), reflecting field-dependent R!
         other_moke_idx = next(
             i for i in range(page.moke_combo.count()) if "-10" in page.moke_combo.itemText(i)
         )
@@ -280,8 +368,25 @@ def test_main_window_rigol_calculator_route_rendering_and_read_only_safety(
         assert calc_page.isVisible()
         assert calc_page.width() > 600
         assert calc_page.height() > 400
+        # Switch to Fixed R so plots are realized and check rendered geometry
+        calc_page.set_source_mode("resistor")
+        calc_page.r_nominal_edit.setText("114 ohm")
+        qapp.processEvents()
         assert calc_page.voltage_plot.width() > 250
         assert calc_page.voltage_plot.height() > 120
+        # Fixed R automatically syncs to RigolPage (resistance + ±670 mV MTJ dial bounds!)
+        assert "114" in window.rigol_page.sample_load_estimate.resistance.text()
+        assert "114" in window.rigol_page.voltage_meters.quick_resistance_edit.text()
+        assert window.rigol_page.voltage_meters.mtj_meter.scale_v == pytest.approx(0.67)
+
+        # Loading a measured Keithley curve in Load Calculator automatically drives RigolPage!
+        assert calc_page.load_csv_file(SAMPLE_SWEEP_CSV) is True
+        qapp.processEvents()
+        assert window.rigol_page.sample_load_estimate.linked_model is not None
+        assert window.rigol_page.sample_load_estimate.linked_model.is_measured_curve is True
+        assert window.rigol_page.voltage_meters.mtj_meter.active is True
+        assert window.rigol_page.voltage_meters.mtj_meter.scale_v == pytest.approx(0.67)
+        assert "Synced:" in window.rigol_page.voltage_meters.summary_label.text()
 
         # Theme switch propagates to dark plot canvas
         window._set_theme_mode("dark", persist=False)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import sys
 import time
 from collections import deque
@@ -35,8 +36,9 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QCloseEvent, QResizeEvent
+from PySide6.QtGui import QCloseEvent, QFontMetrics, QResizeEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -67,6 +69,8 @@ from qfluentwidgets import (
     Flyout,
     FlyoutAnimationType,
     FlyoutViewBase,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     PlainTextEdit,
     PrimaryPushButton,
@@ -79,6 +83,7 @@ from qfluentwidgets import (
     TitleLabel,
     ToggleButton,
     TransparentPushButton,
+    TransparentToggleToolButton,
     TransparentToolButton,
     isDarkTheme,
 )
@@ -108,7 +113,11 @@ from app.devices.anritsu_ms2830a.ui.manual_archive_worker import ManualArchiveWo
 from app.devices.anritsu_ms2830a.ui.readback_dialog import AnritsuReadbackDialog
 from app.devices.anritsu_ms2830a.ui.sweep_timing_dialog import SweepTimingDialog
 from app.domain.errors import ConfigurationError, ExecutionError, SafetyViolation
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.manual_metadata import (
+    DeviceStateSnapshot,
+    ManualMetadataValue,
+    StationParameterSnapshot,
+)
 from app.domain.quantities import (
     DIMENSION_CURRENT,
     DIMENSION_DB,
@@ -154,6 +163,7 @@ from app.spectrum.stripe_correction import (
     reconstruct_stripe_bands,
     stripe_band_mask,
 )
+from app.spectrum.transient_analysis import SpectrogramCapture, TransientReferenceSpectrum
 from app.storage import (
     ManualSpectrumArchive,
     ManualSpectrumSaveMode,
@@ -191,6 +201,7 @@ from .spectrum_controls import (
     StripeSwitch,
 )
 from .spectrum_workbench import SpectrumWorkbench
+from .transient_recorder_dialog import TransientSpectrogramDialog
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +220,7 @@ class AnritsuPageState(StrEnum):
     AVERAGING_REFERENCE = "averaging_reference"
     ACQUIRING_SPECTRUM = "acquiring_spectrum"
     ACQUIRING_REFERENCE = "acquiring_reference"
+    RECORDING_SPECTROGRAM = "recording_spectrogram"
     CONFIGURING = "configuring"
     STOPPING = "stopping"
     ERROR = "error"
@@ -252,9 +264,16 @@ def _set_dynamic_property(widget: QWidget, name: str, value: object) -> bool:
     return True
 
 
+def _is_native_windows_qpa() -> bool:
+    if sys.platform != "win32":
+        return False
+    app = QApplication.instance()
+    return app is None or app.platformName().lower() == "windows"
+
+
 def _ensure_win32_taskbar_window(widget: QWidget) -> None:
     """Ensure an unowned top-level floating window gets native Windows taskbar minimization."""
-    if sys.platform != "win32":
+    if not _is_native_windows_qpa():
         return
     try:
         import win32con
@@ -267,6 +286,116 @@ def _ensure_win32_taskbar_window(widget: QWidget) -> None:
             if updated != ex_style:
                 win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, updated)
     except (ImportError, OSError, RuntimeError, ValueError):
+        return
+    except Exception as exc:
+        if type(exc).__name__ != "error":
+            raise
+        return
+
+
+def _apply_win32_topmost(widget: QWidget, *, topmost: bool) -> None:
+    """Bring a top-level window cleanly to the front of its Windows Z-order band."""
+    if not _is_native_windows_qpa():
+        return
+    try:
+        import win32con
+        import win32gui
+
+        hwnd = int(widget.winId())
+        if hwnd:
+            insert_after = win32con.HWND_TOPMOST if topmost else win32con.HWND_NOTOPMOST
+            flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+            win32gui.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags)
+            if not topmost:
+                win32gui.SetWindowPos(hwnd, win32con.HWND_TOP, 0, 0, 0, 0, flags)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return
+    except Exception as exc:
+        if type(exc).__name__ != "error":
+            raise
+        return
+
+
+def _show_floating_quicksave_toast(
+    window: StationDialog,
+    banner: NotificationBanner,
+    message: str,
+    *,
+    severity: str,
+    bottom_clearance: int,
+) -> None:
+    """Present a width-constrained, middle-elided Fluent InfoBar above the footer."""
+    banner.clear_message()
+    normalized = severity.strip().lower()
+    banner.last_message = message
+    banner.last_severity = normalized
+    methods = {
+        "info": InfoBar.info,
+        "success": InfoBar.success,
+        "warning": InfoBar.warning,
+        "error": InfoBar.error,
+    }
+    factory = methods.get(normalized, InfoBar.warning)
+    title = "QuickSave" if normalized == "success" else normalized.title()
+
+    details_line = message
+    filename_line: str | None = None
+    if " (" in message and message.startswith("QuickSaved ") and message.endswith(")"):
+        prefix, rest = message.split(" (", 1)
+        filename_line = prefix[len("QuickSaved "):].strip()
+        details_line = rest[:-1].strip()
+
+    max_w = min(560, max(300, window.width() - 48))
+    max_text_w = max(180, max_w - 84)
+    duration = 7000 if normalized == "success" else 10_000
+    bar = factory(
+        title=title,
+        content=details_line,
+        orient=Qt.Orientation.Vertical,
+        isClosable=True,
+        duration=duration,
+        position=InfoBarPosition.NONE,
+        parent=window,
+    )
+    banner._active_bar = bar
+    content_label = getattr(bar, "contentLabel", None)
+    if content_label is not None:
+        fm = QFontMetrics(content_label.font())
+        lines: list[str] = [details_line]
+        if filename_line:
+            lines.append(
+                fm.elidedText(filename_line, Qt.TextElideMode.ElideMiddle, max_text_w)
+            )
+        rendered = "\n".join(lines)
+        content_label.setWordWrap(True)
+        content_label.setMaximumWidth(max_text_w)
+        content_label.setText(rendered)
+        content_label.setToolTip(message)
+    bar.setMaximumWidth(max_w)
+    layout = bar.layout()
+    if layout is not None:
+        layout.activate()
+    bar.adjustSize()
+    _position_floating_quicksave_toast(window, banner, bottom_clearance=bottom_clearance)
+    bar.raise_()
+
+
+def _position_floating_quicksave_toast(
+    window: StationDialog,
+    banner: NotificationBanner,
+    *,
+    bottom_clearance: int,
+) -> None:
+    bar = getattr(banner, "_active_bar", None)
+    if bar is None:
+        return
+    try:
+        if not bar.isVisible():
+            return
+        x = max(16, window.width() - bar.width() - 20)
+        y = max(48, window.height() - bar.height() - bottom_clearance)
+        bar.move(x, y)
+    except RuntimeError:
         return
 
 
@@ -294,6 +423,8 @@ def _configure_floating_window(
     )
     if stay_on_top:
         flags |= Qt.WindowType.WindowStaysOnTopHint
+    else:
+        flags &= ~Qt.WindowType.WindowStaysOnTopHint
     window.setWindowFlags(flags)
     window.setModal(False)
     if owner is not None:
@@ -350,6 +481,287 @@ class _ReferenceIoTask(QRunnable):
                 self.signals.finished.emit(self, self._operation, self._path, result, None)
             except RuntimeError:
                 pass
+
+
+class _QuickSaveSignals(QObject):
+    finished = Signal(object, str, object, object)
+
+
+class _QuickSaveTask(QRunnable):
+    """Run non-blocking QuickSave (HDF5 + metadata JSON + PNG) off the GUI thread."""
+
+    def __init__(self, source_window: str, request: object) -> None:
+        super().__init__()
+        self.signals = _QuickSaveSignals()
+        self._source_window = source_window
+        self._request = request
+
+    def run(self) -> None:
+        try:
+            from app.storage.spectrogram_session_store import save_spectrogram_quicksave
+
+            result = save_spectrogram_quicksave(self._request)
+        except Exception as exc:  # noqa: BLE001 - worker boundary reports all I/O failures
+            try:
+                self.signals.finished.emit(self, self._source_window, None, str(exc))
+            except RuntimeError:
+                pass
+        else:
+            try:
+                self.signals.finished.emit(self, self._source_window, result, None)
+            except RuntimeError:
+                pass
+
+
+class _ContinuousLogWorker(QObject):
+    """Serialized background writer for ContinuousSpectrogramLogger."""
+
+    opened = Signal(int, object)
+    frame_committed = Signal(int, int)
+    closed = Signal(int, object)
+    failed = Signal(int, str, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._logger: object | None = None
+        self._session_id: int = 0
+
+    @Slot(int, object, object, str, str, str, object, str)
+    def open_session(
+        self,
+        session_id: int,
+        path: object,
+        initial_snapshot: object,
+        source_label: str,
+        acquisition_mode: str,
+        settings_source: str,
+        reference: object,
+        reference_mode: str,
+    ) -> None:
+        if self._logger is not None:
+            self._close_internal("aborted", None, "replaced by new session", emit_error=False)
+        self._session_id = int(session_id)
+        try:
+            from app.storage.spectrogram_session_store import ContinuousSpectrogramLogger
+
+            self._logger = ContinuousSpectrogramLogger(
+                path,
+                initial_snapshot=initial_snapshot,
+                source_label=source_label,
+                acquisition_mode=acquisition_mode,
+                settings_source=settings_source,
+                reference=reference,
+                reference_mode=reference_mode,
+            )
+            self.opened.emit(self._session_id, path)
+        except Exception as exc:  # noqa: BLE001 - report all storage errors cleanly
+            self._logger = None
+            self.failed.emit(self._session_id, "open", str(exc))
+
+    @Slot(int, object, float, object)
+    def append_frame(
+        self, session_id: int, trace: object, elapsed_s: float, station_snapshot: object
+    ) -> None:
+        if self._logger is None or int(session_id) != self._session_id:
+            return
+        try:
+            frame_index = self._logger.append_frame(
+                trace,
+                elapsed_s=float(elapsed_s),
+                station_snapshot=station_snapshot,
+            )
+            committed = int(getattr(self._logger, "committed_frame_count", int(frame_index) + 1))
+            self.frame_committed.emit(self._session_id, committed)
+        except Exception as exc:  # noqa: BLE001 - report frame persistence errors
+            self.failed.emit(self._session_id, "append", str(exc))
+
+    @Slot(int, str, object, str)
+    def close_session(
+        self, session_id: int, status: str, final_snapshot: object, reason: str
+    ) -> None:
+        if int(session_id) != self._session_id:
+            return
+        result = self._close_internal(status, final_snapshot, reason, emit_error=True)
+        self.closed.emit(self._session_id, result)
+
+    @Slot(str)
+    def shutdown_worker(self, reason: str) -> None:
+        if self._logger is not None:
+            self._close_internal("aborted", None, reason, emit_error=False)
+        thread = QThread.currentThread()
+        if thread is not None:
+            thread.quit()
+
+    def _close_internal(
+        self,
+        status: str,
+        final_snapshot: object,
+        reason: str,
+        *,
+        emit_error: bool,
+    ) -> object | None:
+        logger = self._logger
+        if logger is None:
+            return None
+        self._logger = None
+        try:
+            return logger.close(
+                status=status,
+                final_snapshot=final_snapshot,
+                reason=reason,
+            )
+        except Exception as exc:  # noqa: BLE001 - never leave close errors silent
+            if emit_error:
+                self.failed.emit(self._session_id, "close", str(exc))
+            return None
+
+
+class _ContinuousLogController(QObject):
+    """FIFO queued background controller for durable continuous spectrogram + device logging."""
+
+    _open_request = Signal(int, object, object, str, str, str, object, str)
+    _append_request = Signal(int, object, float, object)
+    _close_request = Signal(int, str, object, str)
+    _shutdown_request = Signal(str)
+
+    opened = Signal(object)
+    frame_committed = Signal(int)
+    closed = Signal(object)
+    failed = Signal(str, str)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._thread: QThread | None = None
+        self._worker: _ContinuousLogWorker | None = None
+        self._session_id = 0
+        self._active = False
+        self._closing = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def is_busy(self) -> bool:
+        return self._active or self._closing
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            return
+        thread = QThread(self)
+        thread.setObjectName("anritsu-continuous-spectrogram-log")
+        worker = _ContinuousLogWorker()
+        worker.moveToThread(thread)
+        thread.finished.connect(worker.deleteLater)
+        self._open_request.connect(worker.open_session, Qt.ConnectionType.QueuedConnection)
+        self._append_request.connect(worker.append_frame, Qt.ConnectionType.QueuedConnection)
+        self._close_request.connect(worker.close_session, Qt.ConnectionType.QueuedConnection)
+        self._shutdown_request.connect(worker.shutdown_worker, Qt.ConnectionType.QueuedConnection)
+        worker.opened.connect(self._on_opened)
+        worker.frame_committed.connect(self._on_frame_committed)
+        worker.closed.connect(self._on_closed)
+        worker.failed.connect(self._on_failed)
+        self._thread = thread
+        self._worker = worker
+        thread.start()
+
+    def open_session(
+        self,
+        path: Path,
+        initial_snapshot: StationParameterSnapshot,
+        *,
+        source_label: str = "TRAC1_CONT",
+        acquisition_mode: str = "continuous",
+        settings_source: str = "",
+        reference: ReferenceSpectrum | TransientReferenceSpectrum | None = None,
+        reference_mode: str = "none",
+    ) -> None:
+        self._ensure_thread()
+        self._session_id += 1
+        self._active = True
+        self._closing = False
+        self._open_request.emit(
+            self._session_id,
+            path,
+            initial_snapshot,
+            source_label,
+            acquisition_mode,
+            settings_source,
+            reference,
+            reference_mode,
+        )
+
+    def append_frame(
+        self,
+        trace: SpectrumTrace,
+        elapsed_s: float,
+        station_snapshot: StationParameterSnapshot,
+    ) -> None:
+        if not self._active:
+            return
+        self._append_request.emit(self._session_id, trace, float(elapsed_s), station_snapshot)
+
+    def close_session(
+        self,
+        status: Literal["completed", "aborted", "faulted"] = "completed",
+        *,
+        final_snapshot: StationParameterSnapshot | None = None,
+        reason: str = "",
+    ) -> None:
+        if not self._active:
+            return
+        self._active = False
+        self._closing = True
+        self._close_request.emit(self._session_id, status, final_snapshot, reason)
+
+    @Slot(int, object)
+    def _on_opened(self, session_id: int, path: object) -> None:
+        if int(session_id) != self._session_id:
+            return
+        self.opened.emit(path)
+
+    @Slot(int, int)
+    def _on_frame_committed(self, session_id: int, committed: int) -> None:
+        if int(session_id) != self._session_id:
+            return
+        self.frame_committed.emit(int(committed))
+
+    @Slot(int, object)
+    def _on_closed(self, session_id: int, result: object) -> None:
+        if int(session_id) != self._session_id:
+            return
+        self._active = False
+        self._closing = False
+        self.closed.emit(result)
+
+    @Slot(int, str, str)
+    def _on_failed(self, session_id: int, operation: str, message: str) -> None:
+        if int(session_id) != self._session_id:
+            return
+        if operation == "open":
+            self._active = False
+            self._closing = False
+        elif operation == "close":
+            self._closing = False
+        self.failed.emit(operation, message)
+
+    def shutdown(self, *, timeout_ms: int = 4000) -> bool:
+        if self._thread is None:
+            return True
+        if not self._thread.isRunning():
+            self._thread = None
+            self._worker = None
+            self._active = False
+            self._closing = False
+            return True
+        self._active = False
+        self._closing = False
+        self._shutdown_request.emit("window closed")
+        stopped = self._thread.wait(timeout_ms)
+        if stopped:
+            self._thread = None
+            self._worker = None
+        return stopped
 
 
 def _finish_spectrum_form(form: QFormLayout) -> None:
@@ -894,16 +1306,34 @@ class _SpectrogramBuffer:
     """Memory-bounded rolling store for already completed passive trace frames."""
 
     MAX_WINDOW_S = 120.0
+    MAX_CUSTOM_WINDOW_S = 86_400.0
     MIN_ROW_INTERVAL_S = 0.1
     MAX_ROWS = int(MAX_WINDOW_S / MIN_ROW_INTERVAL_S) + 2
+    MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
 
     def __init__(self) -> None:
         self._frequencies_hz: np.ndarray | None = None
         self._grid_id = 0
-        self._rows: deque[tuple[float, np.ndarray]] = deque(maxlen=self.MAX_ROWS)
-        self._processing_rows: deque[tuple[float, np.ndarray]] = deque(maxlen=self.MAX_ROWS)
+        self._max_window_s: float = self.MAX_WINDOW_S
+        self._rows: deque[tuple[float, np.ndarray]] = deque()
+        self._rows_utc: deque[datetime] = deque()
+        self._processing_rows: deque[tuple[float, np.ndarray]] = deque()
+        self._processing_rows_utc: deque[datetime] = deque()
         self._last_input = None
         self.configuration_generation = None
+
+    @property
+    def max_window_s(self) -> float:
+        return self._max_window_s
+
+    def set_max_window_s(self, seconds: float) -> float:
+        value = float(seconds)
+        if not math.isfinite(value) or not 1.0 <= value <= self.MAX_CUSTOM_WINDOW_S:
+            raise ValueError(
+                f"Spectrogram accumulation window must be between 1 s and {int(self.MAX_CUSTOM_WINDOW_S)} s."
+            )
+        self._max_window_s = max(self.MAX_WINDOW_S, value)
+        return self._max_window_s
 
     @property
     def grid_id(self) -> int:
@@ -913,11 +1343,33 @@ class _SpectrogramBuffer:
     def row_count(self) -> int:
         return len(self._rows)
 
+    def window_stats(self, window_s: float) -> tuple[int, float]:
+        """Return (frame_count, buffered_span_s) available for QuickSave within ``window_s``."""
+        if self._frequencies_hz is None or self._frequencies_hz.size < 2:
+            return (0, 0.0)
+        rows = self._processing_rows if self._processing_rows else self._rows
+        if not rows:
+            return (0, 0.0)
+        latest = rows[-1][0]
+        cutoff = latest - float(window_s)
+        first_stamp: float | None = None
+        count = 0
+        for stamp, _row in rows:
+            if stamp >= cutoff:
+                if first_stamp is None:
+                    first_stamp = stamp
+                count += 1
+        if count == 0 or first_stamp is None:
+            return (0, 0.0)
+        return (count, max(0.0, float(latest - first_stamp)))
+
     def clear(self) -> None:
         self._frequencies_hz = None
         self._grid_id += 1
         self._rows.clear()
+        self._rows_utc.clear()
         self._processing_rows.clear()
+        self._processing_rows_utc.clear()
         self._last_input = None
         self.configuration_generation = None
 
@@ -925,6 +1377,11 @@ class _SpectrogramBuffer:
         if trace is self._last_input:
             return
         timestamp = time.monotonic() if now is None else float(now)
+        acquired_utc = trace.acquired_at_utc
+        if acquired_utc.tzinfo is None or acquired_utc.utcoffset() is None:
+            acquired_utc = acquired_utc.replace(tzinfo=UTC)
+        else:
+            acquired_utc = acquired_utc.astimezone(UTC)
         frequencies = np.asarray(trace.frequencies_hz, dtype=np.float64)
         powers = np.asarray(trace.powers_dbm, dtype=np.float64)
         if (
@@ -950,32 +1407,101 @@ class _SpectrogramBuffer:
         # heatmap display decimation. Immutable doubles preserve subtraction.
         exact = powers
         self._processing_rows.append((timestamp, exact))
+        self._processing_rows_utc.append(acquired_utc)
         self._last_input = trace
-        limit = max(1, min(self.MAX_ROWS, (64 * 1024 * 1024) // max(1, exact.nbytes)))
+        row_cap_for_window = max(self.MAX_ROWS, int(self._max_window_s / self.MIN_ROW_INTERVAL_S) + 2)
+        memory_cap = max(1, self.MEMORY_LIMIT_BYTES // max(1, exact.nbytes))
+        limit = max(1, min(row_cap_for_window, memory_cap))
         while len(self._processing_rows) > limit:
             self._processing_rows.popleft()
-        if self._rows and timestamp - self._rows[-1][0] < self.MIN_ROW_INTERVAL_S:
+            if self._processing_rows_utc:
+                self._processing_rows_utc.popleft()
+        effective_interval = max(
+            self.MIN_ROW_INTERVAL_S,
+            self._max_window_s / max(1, memory_cap),
+        )
+        if self._rows and timestamp - self._rows[-1][0] < effective_interval:
             self._rows[-1] = (timestamp, powers)
+            if self._rows_utc:
+                self._rows_utc[-1] = acquired_utc
         else:
             self._rows.append((timestamp, powers))
-        cutoff = timestamp - self.MAX_WINDOW_S
+            self._rows_utc.append(acquired_utc)
+        cutoff = timestamp - self._max_window_s
         while self._rows and self._rows[0][0] < cutoff:
             self._rows.popleft()
+            if self._rows_utc:
+                self._rows_utc.popleft()
         while len(self._rows) > limit:
             self._rows.popleft()
+            if self._rows_utc:
+                self._rows_utc.popleft()
         while len(self._processing_rows) > 64 and self._processing_rows[0][0] < cutoff:
             self._processing_rows.popleft()
+            if self._processing_rows_utc:
+                self._processing_rows_utc.popleft()
 
     def reset_processing(self):
         self._processing_rows.clear()
+        self._processing_rows_utc.clear()
         self._last_input = None
+
+    def capture_snapshot(
+        self,
+        window_s: float | None = None,
+        *,
+        processing: bool = True,
+        source_label: str = "LIVE_BUFFER",
+        metadata: Mapping[str, str] | None = None,
+    ) -> SpectrogramCapture | None:
+        """Build an immutable SpectrogramCapture covering up to ``window_s`` of buffered frames."""
+        if self._frequencies_hz is None or self._frequencies_hz.size < 2:
+            return None
+        if processing and self._processing_rows:
+            rows = tuple(self._processing_rows)
+            utcs = tuple(self._processing_rows_utc)
+        elif self._rows:
+            rows = tuple(self._rows)
+            utcs = tuple(self._rows_utc)
+        else:
+            return None
+        if window_s is not None:
+            cutoff = rows[-1][0] - float(window_s)
+            indices = [idx for idx, (stamp, _row) in enumerate(rows) if stamp >= cutoff]
+            if not indices:
+                return None
+            selected_rows = [rows[idx] for idx in indices]
+            selected_utcs = (
+                tuple(utcs[idx] for idx in indices)
+                if len(utcs) == len(rows)
+                else ()
+            )
+        else:
+            selected_rows = list(rows)
+            selected_utcs = utcs if len(utcs) == len(rows) else ()
+        t0 = selected_rows[0][0]
+        timestamps = np.asarray(
+            [max(0.0, float(stamp - t0)) for stamp, _row in selected_rows],
+            dtype=np.float64,
+        )
+        if timestamps.size > 1:
+            timestamps = np.maximum.accumulate(timestamps)
+        matrix = np.vstack([row for _stamp, row in selected_rows]).astype(np.float64, copy=False)
+        return SpectrogramCapture(
+            frequencies_hz=self._frequencies_hz,
+            timestamps_s=timestamps,
+            powers_dbm=matrix,
+            acquired_at_utc=selected_utcs,
+            source_label=source_label,
+            metadata=dict(metadata or {}),
+        )
 
     def processing_tail(self, count):
         selected = tuple(self._processing_rows)[-count:]
         return tuple(stamp for stamp, _ in selected), tuple(row for _, row in selected)
 
     def snapshot(
-        self, window_s: int, *, now: float | None = None
+        self, window_s: float, *, now: float | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         if self._frequencies_hz is None or not self._rows:
             return None
@@ -989,12 +1515,7 @@ class _SpectrogramBuffer:
         return self._frequencies_hz.copy(), elapsed, matrix
 
     def recent_power_rows(self, max_rows: int = 24) -> tuple[tuple[float, ...], ...]:
-        """Return a bounded temporal sample for EMI classification.
-
-        The full 120-second buffer belongs to the spectrogram.  Re-copying it
-        for every analysis frame scales poorly and gives the stationary-line
-        classifier little additional value over a recent representative tail.
-        """
+        """Return a bounded temporal sample for EMI classification."""
 
         count = max(0, int(max_rows))
         if count == 0:
@@ -1004,11 +1525,11 @@ class _SpectrogramBuffer:
             for _stamp, row in tuple(self._rows)[-count:]
         )
 
-    def frame_snapshot(self, window_s: int, *, processing=False, warmup_frames=0):
+    def frame_snapshot(self, window_s: float, *, processing=False, warmup_frames=0):
         """Share immutable rows and read-only frequency grid without per-frame tuple copies."""
         if self._frequencies_hz is None or not self._rows:
             return None
-        cutoff = self._rows[-1][0] - window_s
+        cutoff = self._rows[-1][0] - float(window_s)
         source = self._processing_rows if processing else self._rows
         source = tuple(source)
         first = next((i for i, (stamp, _row) in enumerate(source) if stamp >= cutoff), len(source))
@@ -1019,10 +1540,12 @@ class _SpectrogramBuffer:
 
 
 class _AnritsuSpectrogramWidget(QWidget):
-    """Theme-aware rolling frequency/time heatmap."""
+    """Theme-aware rolling frequency/time heatmap with on-demand axis swap."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._swap_axes = False
+        self._last_render_args: tuple[np.ndarray, np.ndarray, np.ndarray, str, tuple[float, float] | None] | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -1030,8 +1553,7 @@ class _AnritsuSpectrogramWidget(QWidget):
         self.plot.setObjectName("anritsuSpectrogramPlot")
         self.plot.setMenuEnabled(True)
         self.plot.setMouseEnabled(x=True, y=True)
-        self.plot.setLabel("bottom", "Frequency", units="Hz")
-        self.plot.setLabel("left", "Time before latest frame", units="s")
+        self._update_axis_labels()
         self.image = pg.ImageItem(axisOrder="row-major")
         self.plot.addItem(self.image)
         self.colormap = pg.colormap.get("viridis")
@@ -1045,8 +1567,32 @@ class _AnritsuSpectrogramWidget(QWidget):
         self.color_bar.setImageItem(self.image, insert_in=self.plot.getPlotItem())
         self.color_bar.axis.setLabel("Amplitude", units="dBm")
         own_plot_item_menus(self.color_bar, self.plot)
+        self.plot.viewport().installEventFilter(self)
         layout.addWidget(self.plot, 1)
         self._apply_theme()
+
+    @property
+    def swap_axes(self) -> bool:
+        return self._swap_axes
+
+    def _update_axis_labels(self) -> None:
+        if self._swap_axes:
+            self.plot.setLabel("bottom", "Relative time", units="s")
+            self.plot.setLabel("left", "Frequency", units="Hz")
+        else:
+            self.plot.setLabel("bottom", "Frequency", units="Hz")
+            self.plot.setLabel("left", "Relative time", units="s")
+
+    def set_swap_axes(self, swapped: bool) -> None:
+        target = bool(swapped)
+        if target == self._swap_axes:
+            return
+        self._swap_axes = target
+        self._update_axis_labels()
+        if self._last_render_args is not None:
+            freqs, elapsed, matrix, unit, levels = self._last_render_args
+            self.set_data(freqs, elapsed, matrix, unit=unit, color_levels=levels)
+        self.reset_view()
 
     def set_data(
         self,
@@ -1061,6 +1607,7 @@ class _AnritsuSpectrogramWidget(QWidget):
         if levels is None:
             self.clear()
             return
+        self._last_render_args = (frequencies_hz, elapsed_s, matrix, unit, color_levels)
         low, high = levels
         if unit != self._amplitude_unit:
             self.colormap = pg.colormap.get("CET-D1" if unit == "W" else "viridis")
@@ -1072,16 +1619,45 @@ class _AnritsuSpectrogramWidget(QWidget):
         y_min = float(elapsed_s[0]) if elapsed_s.size > 1 else -1.0
         y_max = max(float(elapsed_s[-1]), 0.0)
         y_height = max(y_max - y_min, 1.0)
-        self.image.setImage(matrix, autoLevels=False, levels=(float(low), float(high)))
-        self.image.setRect(QRectF(min(x_min, x_max), y_min, x_width, y_height))
+        if self._swap_axes:
+            self.image.setImage(matrix.T, autoLevels=False, levels=(float(low), float(high)))
+            self.image.setRect(QRectF(y_min, min(x_min, x_max), y_height, x_width))
+        else:
+            self.image.setImage(matrix, autoLevels=False, levels=(float(low), float(high)))
+            self.image.setRect(QRectF(min(x_min, x_max), y_min, x_width, y_height))
         self.color_bar.setLevels((float(low), float(high)))
         self.color_bar.axis.setLabel("Signed residual" if unit == "W" else "Amplitude", units=unit)
 
     def clear(self) -> None:
+        self._last_render_args = None
         self.image.clear()
 
     def reset_view(self) -> None:
-        self.plot.getViewBox().autoRange()
+        view = self.plot.getViewBox()
+        view.enableAutoRange(x=True, y=True)
+        view.updateAutoRange()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.plot.viewport() and event.type() == QEvent.Type.Wheel:
+            modifiers = event.modifiers()
+            if not (modifiers & Qt.KeyboardModifier.ControlModifier):
+                delta_x = event.angleDelta().x()
+                delta_y = event.angleDelta().y()
+                horizontal_delta = 0
+                if delta_x != 0 and abs(delta_x) >= abs(delta_y):
+                    horizontal_delta = delta_x
+                elif delta_y != 0 and bool(modifiers & Qt.KeyboardModifier.ShiftModifier):
+                    horizontal_delta = delta_y
+                if horizontal_delta != 0:
+                    view = self.plot.getViewBox()
+                    if view.state["mouseEnabled"][0]:
+                        x_min, x_max = view.viewRange()[0]
+                        span = float(x_max - x_min)
+                        if math.isfinite(span) and span > 0.0:
+                            view.translateBy(x=-(horizontal_delta / 120.0) * 0.12 * span, y=0.0)
+                            event.accept()
+                            return True
+        return super().eventFilter(watched, event)
 
     def event(self, event: QEvent) -> bool:
         if event.type() in {
@@ -1108,6 +1684,10 @@ class _AnritsuSpectrogramWindow(StationDialog):
 
     source_changed = Signal(str)
     window_changed = Signal(int)
+    custom_window_requested = Signal(str)
+    swap_axes_changed = Signal(bool)
+    quicksave_requested = Signal()
+    record_requested = Signal()
     closed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1115,17 +1695,15 @@ class _AnritsuSpectrogramWindow(StationDialog):
         _configure_floating_window(self, parent, stay_on_top=True)
         self.setWindowTitle("Anritsu MS2830A — Spectrogram")
         self.setObjectName("anritsuSpectrogramWindow")
-        self.resize(820, 560)
+        self.resize(840, 580)
         self.setMinimumSize(520, 380)
+        self._quicksave_idle_label = "QuickSave (30 s)"
+        self._quicksave_busy = False
+        self._user_pinned_topmost = True
         surface = self.use_modal_shell_content().surface
-        layout = self.modal_content_layout(spacing=8)
-        header = QHBoxLayout()
-        header.addWidget(StrongBodyLabel("Live spectrogram", surface))
-        header.addStretch(1)
-        layout.addLayout(header)
-        controls = QGridLayout()
-        controls.setHorizontalSpacing(8)
-        controls.setVerticalSpacing(6)
+        layout = self.modal_content_layout(spacing=6)
+        self.banner = NotificationBanner(surface)
+        layout.addWidget(self.banner)
         self.source = ComboBox(surface)
         self.source.addItem("Current correction and filters", userData="current")
         self.source.addItem("Raw input + filters", userData="raw")
@@ -1136,28 +1714,95 @@ class _AnritsuSpectrogramWindow(StationDialog):
         for seconds in (30, 60, 90, 120):
             self.window_span.addItem(f"{seconds} s", userData=seconds)
         self.window_span.setToolTip(
-            "Choose the rolling time window retained in the spectrogram."
+            "Rolling Live spectrogram buffer window captured by QuickSave (30 s – 120 s presets; "
+            "use Custom below for any duration from 1 s up to 24 h)."
         )
         self.reset_view = PushButton("Reset view", surface)
         self.reset_view.setToolTip("Show the complete frequency and time range.")
+        self.quicksave_button = PushButton(FluentIcon.SAVE, self._quicksave_idle_label, surface)
+        self.quicksave_button.setToolTip(
+            "Snapshots the last 30 s accumulated in the rolling Live spectrogram buffer "
+            "(30 s / 60 s / 90 s / 120 s / Custom up to 24 h), or 1 trace if Live hasn't buffered frames yet, "
+            "plus current trace, active reference, PNG preview, and all connected station device parameters."
+        )
+        self.custom_window = LineEdit(surface)
+        self.custom_window.setPlaceholderText("Custom window, e.g. 600 s, 10 min, 1 h")
+        self.custom_window.setAccessibleName("Custom spectrogram accumulation duration with unit")
+        self.custom_window.setClearButtonEnabled(True)
+        self.apply_custom_window = PushButton("Set", surface)
+        self.apply_custom_window.setToolTip(
+            "Apply a custom rolling Live buffer & QuickSave duration (1 s to 24 h)."
+        )
+        self.swap_axes = CheckBox("Swap axes (X ↔ Y)", surface)
+        self.swap_axes.setToolTip("Swap frequency and time axes on demand.")
+        self.record_spectrogram = PushButton("Record N frames && analyze…", surface)
+        self.record_spectrogram.setToolTip(
+            "Record N frames continuously, optionally stream synchronized all-device parameters, and analyze transient states."
+        )
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(StrongBodyLabel("Live spectrogram", surface))
+        header.addStretch(1)
+        header.addWidget(self.quicksave_button)
+        header.addWidget(self.reset_view)
+        layout.addLayout(header)
+
+        controls = QGridLayout()
+        controls.setHorizontalSpacing(8)
+        controls.setVerticalSpacing(6)
         controls.addWidget(BodyLabel("Trace", surface), 0, 0)
-        controls.addWidget(self.source, 0, 1, 1, 2)
-        controls.addWidget(BodyLabel("Window", surface), 1, 0)
-        controls.addWidget(self.window_span, 1, 1)
-        controls.addWidget(self.reset_view, 1, 2)
+        controls.addWidget(self.source, 0, 1)
+        controls.addWidget(BodyLabel("Window", surface), 0, 2)
+        controls.addWidget(self.window_span, 0, 3)
+        controls.addWidget(BodyLabel("Custom", surface), 1, 0)
+        controls.addWidget(self.custom_window, 1, 1, 1, 2)
+        controls.addWidget(self.apply_custom_window, 1, 3)
         controls.setColumnStretch(1, 1)
         layout.addLayout(controls)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        action_row.addWidget(self.swap_axes)
+        action_row.addStretch(1)
+        action_row.addWidget(self.record_spectrogram)
+        layout.addLayout(action_row)
+
         self.spectrogram = _AnritsuSpectrogramWidget(surface)
         layout.addWidget(self.spectrogram, 1)
-        self.status = CaptionLabel("Waiting for completed Live frames.", surface)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        status_col = QVBoxLayout()
+        status_col.setContentsMargins(0, 0, 0, 0)
+        status_col.setSpacing(2)
+        self.status = CaptionLabel(
+            "Waiting for completed Live frames · QuickSave snapshots the active rolling window (or 1 trace).",
+            surface,
+        )
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        footer = QHBoxLayout()
-        footer.addStretch(1)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_col.addWidget(self.status)
+        self.quicksave_status = CaptionLabel("", surface)
+        self.quicksave_status.setObjectName("muted")
+        self.quicksave_status.setWordWrap(True)
+        self.quicksave_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.quicksave_status.hide()
+        status_col.addWidget(self.quicksave_status)
+        footer.addLayout(status_col, 1)
+        self.pin_on_top = TransparentToggleToolButton(FluentIcon.PIN, surface)
+        self.pin_on_top.setFixedSize(30, 30)
+        self.pin_on_top.setChecked(True)
+        self.pin_on_top.setAccessibleName("Keep spectrogram window always on top")
+        self._sync_pin_button_tooltip()
+        self.pin_on_top.toggled.connect(
+            lambda checked: self.set_stay_on_top(checked, user_initiated=True)
+        )
+        footer.addWidget(self.pin_on_top, 0, Qt.AlignmentFlag.AlignBottom)
         self.close_button = PushButton("Close", surface)
         self.close_button.clicked.connect(self.close)
-        footer.addWidget(self.close_button)
+        footer.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(footer)
         self.source.currentIndexChanged.connect(
             lambda: self.source_changed.emit(str(self.source.currentData() or "raw"))
@@ -1165,7 +1810,99 @@ class _AnritsuSpectrogramWindow(StationDialog):
         self.window_span.currentIndexChanged.connect(
             lambda: self.window_changed.emit(int(self.window_span.currentData() or 30))
         )
+        self.apply_custom_window.clicked.connect(
+            lambda: self.custom_window_requested.emit(self.custom_window.text())
+        )
+        self.custom_window.returnPressed.connect(
+            lambda: self.custom_window_requested.emit(self.custom_window.text())
+        )
+        self.swap_axes.toggled.connect(self.swap_axes_changed.emit)
+        self.quicksave_button.clicked.connect(self.quicksave_requested.emit)
+        self.record_spectrogram.clicked.connect(self.record_requested.emit)
         self.reset_view.clicked.connect(self.spectrogram.reset_view)
+
+    def _sync_pin_button_tooltip(self) -> None:
+        self.pin_on_top.setToolTip(
+            "Pinned always on top — click to unpin."
+            if self.pin_on_top.isChecked()
+            else "Not pinned — click to keep this window always on top."
+        )
+
+    def set_stay_on_top(self, stay_on_top: bool, *, user_initiated: bool = False) -> None:
+        target = bool(stay_on_top)
+        if user_initiated:
+            self._user_pinned_topmost = target
+        with QSignalBlocker(self.pin_on_top):
+            self.pin_on_top.setChecked(target)
+        self._sync_pin_button_tooltip()
+        current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if current != target:
+            was_visible = self.isVisible()
+            was_minimized = self.isMinimized()
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, target)
+            if was_visible:
+                if was_minimized:
+                    self.showNormal()
+                else:
+                    self.show()
+                _ensure_win32_taskbar_window(self)
+                _apply_win32_topmost(self, topmost=target)
+                self.raise_()
+                self.activateWindow()
+
+    def set_quicksave_summary(self, label: str, tooltip: str) -> None:
+        self._quicksave_idle_label = label or "QuickSave"
+        if not self._quicksave_busy and self.quicksave_button.text() != self._quicksave_idle_label:
+            self.quicksave_button.setText(self._quicksave_idle_label)
+        if self.quicksave_button.toolTip() != tooltip:
+            self.quicksave_button.setToolTip(tooltip)
+
+    def set_quicksave_busy(self, busy: bool) -> None:
+        self._quicksave_busy = bool(busy)
+        self.quicksave_button.setEnabled(not self._quicksave_busy)
+        target = "QuickSaving…" if self._quicksave_busy else self._quicksave_idle_label
+        if self.quicksave_button.text() != target:
+            self.quicksave_button.setText(target)
+
+    def _show_constrained_toast(self, message: str, *, severity: str) -> None:
+        _show_floating_quicksave_toast(
+            self,
+            self.banner,
+            message,
+            severity=severity,
+            bottom_clearance=108 if isinstance(self, _AnritsuSpectrumWindow) else 84,
+        )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        _position_floating_quicksave_toast(
+            self,
+            self.banner,
+            bottom_clearance=108 if isinstance(self, _AnritsuSpectrumWindow) else 84,
+        )
+
+    def set_quicksave_status(
+        self,
+        message: str,
+        *,
+        error: bool = False,
+        severity: str | None = None,
+        tooltip: str = "",
+        notify: bool = False,
+    ) -> None:
+        target_name = "errorText" if error else "muted"
+        if self.quicksave_status.objectName() != target_name:
+            self.quicksave_status.setObjectName(target_name)
+            style = self.quicksave_status.style()
+            if style is not None:
+                style.unpolish(self.quicksave_status)
+                style.polish(self.quicksave_status)
+        self.quicksave_status.setText(message)
+        self.quicksave_status.setToolTip(tooltip or message)
+        self.quicksave_status.setVisible(bool(message))
+        if notify and message:
+            resolved = severity or ("error" if error else "success")
+            self._show_constrained_toast(message, severity=resolved)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1181,13 +1918,21 @@ class _AnritsuSpectrogramWindow(StationDialog):
             self.spectrogram._apply_theme()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.banner.clear_message()
         super().closeEvent(event)
         self.closed.emit()
 
 
 class _AnritsuSpectrumWindow(StationDialog):
-    """Independent floating mirror of the current spectrum with shared Live controls."""
+    """Independent floating mirror of the current spectrum with shared Live & Spectrogram controls."""
 
+    spectrogram_toggled = Signal(bool)
+    spectrogram_source_changed = Signal(str)
+    spectrogram_window_changed = Signal(int)
+    spectrogram_custom_window_requested = Signal(str)
+    spectrogram_swap_axes_changed = Signal(bool)
+    quicksave_requested = Signal()
+    record_spectrogram_requested = Signal()
     closed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1197,8 +1942,14 @@ class _AnritsuSpectrumWindow(StationDialog):
         self.setObjectName("anritsuSpectrumWindow")
         self.resize(1280, 820)
         self.setMinimumSize(860, 580)
+        self._quicksave_idle_label = "QuickSave (30 s)"
+        self._quicksave_busy = False
+        self._quicksave_window_last_index = 0
+        self._user_pinned_topmost = True
         surface = self.use_modal_shell_content().surface
         layout = self.modal_content_layout(spacing=8)
+        self.banner = NotificationBanner(surface)
+        layout.addWidget(self.banner)
         header = QWidget(surface)
         toolbar = FlowLayout(header, needAni=False, isTight=True)
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -1219,11 +1970,49 @@ class _AnritsuSpectrumWindow(StationDialog):
         self.show_absolute.setAccessibleName("Show absolute spectrum difference")
         self.show_absolute.setToolTip("Show the magnitude of the signed spectrum difference.")
         self.show_absolute.setEnabled(False)
+        self.show_spectrogram = CheckBox("Spectrogram", header)
+        self.show_spectrogram.setToolTip("Show or hide the live time-vs-frequency spectrogram below the spectrum.")
+        self.show_spectrogram.setChecked(False)
+        self.quicksave_button = PushButton(FluentIcon.SAVE, self._quicksave_idle_label, header)
+        self.quicksave_button.setToolTip(
+            "Snapshots the last 30 s accumulated in the rolling Live spectrogram buffer "
+            "(30 s / 60 s / 90 s / 120 s / Custom up to 24 h), or 1 trace if Live hasn't buffered frames yet, "
+            "plus current trace, active reference, PNG preview, and all connected station device parameters."
+        )
+        self.quicksave_window_span = ComboBox(header)
+        for label, seconds in (
+            ("30 s", 30),
+            ("60 s", 60),
+            ("90 s", 90),
+            ("120 s", 120),
+            ("5 min", 300),
+            ("10 min", 600),
+        ):
+            self.quicksave_window_span.addItem(label, userData=seconds)
+        self.quicksave_window_span.addItem("Custom…", userData="custom")
+        self.quicksave_window_span.setMinimumWidth(88)
+        self.quicksave_window_span.setMaximumWidth(116)
+        self.quicksave_window_span.setAccessibleName("QuickSave rolling spectrogram window")
+        self.quicksave_window_span.setToolTip(
+            "Rolling Live spectrogram history window saved by QuickSave (30 s – 24 h). "
+            "Pick a preset or choose Custom… to enter any duration up to 24 h."
+        )
         self.tools_toggle = CheckBox("Analysis tools", header)
         self.tools_toggle.setToolTip("Show or hide the marker, band inspection, and axis range panel.")
         self.tools_toggle.setChecked(True)
-        for control in (self.start_live, self.stop_live, self.live_average, self.show_live_frame, self.stripes,
-                        self.peak_table, self.show_absolute, self.tools_toggle):
+        for control in (
+            self.start_live,
+            self.stop_live,
+            self.live_average,
+            self.show_live_frame,
+            self.stripes,
+            self.peak_table,
+            self.show_absolute,
+            self.show_spectrogram,
+            self.quicksave_button,
+            self.quicksave_window_span,
+            self.tools_toggle,
+        ):
             toolbar.addWidget(control)
         layout.addWidget(header)
         self.spectrum = SpectrumWorkbench(parent=surface)
@@ -1231,34 +2020,260 @@ class _AnritsuSpectrumWindow(StationDialog):
         self.spectrum.set_labels(
             x="Frequency", x_unit="Hz", y="Amplitude", y_unit="dBm"
         )
+
+        # Docked time-vs-frequency spectrogram pane inside the floating Spectrum window
+        self.spectrogram_panel = QWidget(surface)
+        spec_layout = QVBoxLayout(self.spectrogram_panel)
+        spec_layout.setContentsMargins(0, 4, 0, 0)
+        spec_layout.setSpacing(4)
+        spec_bar_host = QWidget(self.spectrogram_panel)
+        spec_bar = FlowLayout(spec_bar_host, needAni=False, isTight=True)
+        spec_bar.setContentsMargins(0, 0, 0, 0)
+        spec_bar.setHorizontalSpacing(6)
+        spec_bar.setVerticalSpacing(4)
+        self.spectrogram_source = ComboBox(spec_bar_host)
+        self.spectrogram_source.addItem("Current correction and filters", userData="current")
+        self.spectrogram_source.addItem("Raw input + filters", userData="raw")
+        self.spectrogram_window_span = ComboBox(spec_bar_host)
+        for seconds in (30, 60, 90, 120):
+            self.spectrogram_window_span.addItem(f"{seconds} s", userData=seconds)
+        self.spectrogram_window_span.setToolTip(
+            "Rolling Live buffer window saved by QuickSave (30 s – 120 s, or Custom up to 24 h)."
+        )
+        self.spectrogram_custom_window = LineEdit(spec_bar_host)
+        self.spectrogram_custom_window.setPlaceholderText("e.g. 600 s, 10 min")
+        self.spectrogram_custom_window.setFixedWidth(120)
+        self.spectrogram_apply_window = PushButton("Set", spec_bar_host)
+        self.spectrogram_swap_axes = CheckBox("Swap X ↔ Y", spec_bar_host)
+        self.spectrogram_swap_axes.setToolTip("Swap horizontal and vertical spectrogram axes (Frequency ↔ Time).")
+        self.spectrogram_reset_view = PushButton("Reset view", spec_bar_host)
+        self.record_spectrogram = PushButton("Record N frames…", spec_bar_host)
+        for widget in (
+            self.spectrogram_source,
+            self.spectrogram_window_span,
+            self.spectrogram_custom_window,
+            self.spectrogram_apply_window,
+            self.spectrogram_swap_axes,
+            self.spectrogram_reset_view,
+            self.record_spectrogram,
+        ):
+            spec_bar.addWidget(widget)
+        spec_layout.addWidget(spec_bar_host)
+        self.spectrogram = _AnritsuSpectrogramWidget(self.spectrogram_panel)
+        self.spectrogram.setMinimumHeight(180)
+        spec_layout.addWidget(self.spectrogram, 1)
+        self.spectrogram_status = CaptionLabel(
+            "Start Live to accumulate a rolling spectrogram.", self.spectrogram_panel
+        )
+        self.spectrogram_status.setObjectName("muted")
+        self.spectrogram_status.setWordWrap(True)
+        spec_layout.addWidget(self.spectrogram_status)
+        self.spectrogram_panel.hide()
+
+        self.plot_splitter = QSplitter(Qt.Orientation.Vertical, surface)
+        self.plot_splitter.setChildrenCollapsible(False)
+        self.plot_splitter.addWidget(self.spectrum)
+        self.plot_splitter.addWidget(self.spectrogram_panel)
+        self.plot_splitter.setStretchFactor(0, 3)
+        self.plot_splitter.setStretchFactor(1, 2)
+
         self.workspace = QSplitter(Qt.Orientation.Horizontal, surface)
         self.workspace.setChildrenCollapsible(False)
-        self.workspace.addWidget(self.spectrum)
+        self.workspace.addWidget(self.plot_splitter)
         self.workspace.addWidget(self.spectrum.tools)
         self.workspace.setStretchFactor(0, 1)
         self.workspace.setStretchFactor(1, 0)
         self.workspace.setSizes([880, 340])
         self.tools_toggle.toggled.connect(self.spectrum.tools.setVisible)
+        self.show_spectrogram.toggled.connect(self._on_spectrogram_toggled)
+        self.quicksave_window_span.currentIndexChanged.connect(self._on_quicksave_window_selected)
+        self.spectrogram_source.currentIndexChanged.connect(
+            lambda: self.spectrogram_source_changed.emit(str(self.spectrogram_source.currentData() or "raw"))
+        )
+        self.spectrogram_window_span.currentIndexChanged.connect(
+            lambda: self.spectrogram_window_changed.emit(int(self.spectrogram_window_span.currentData() or 30))
+        )
+        self.spectrogram_apply_window.clicked.connect(
+            lambda: self.spectrogram_custom_window_requested.emit(self.spectrogram_custom_window.text())
+        )
+        self.spectrogram_custom_window.returnPressed.connect(
+            lambda: self.spectrogram_custom_window_requested.emit(self.spectrogram_custom_window.text())
+        )
+        self.spectrogram_swap_axes.toggled.connect(self.spectrogram_swap_axes_changed.emit)
+        self.spectrogram_reset_view.clicked.connect(self.spectrogram.reset_view)
+        self.quicksave_button.clicked.connect(self.quicksave_requested.emit)
+        self.record_spectrogram.clicked.connect(self.record_spectrogram_requested.emit)
         layout.addWidget(self.workspace, 1)
         self.status = CaptionLabel(
-            "Mirrors completed traces and shares the main Live session.",
+            "Mirrors completed traces and shares the main Live session · QuickSave snapshots the active rolling window (or 1 trace).",
             surface,
         )
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.quicksave_status = CaptionLabel("", surface)
+        self.quicksave_status.setObjectName("muted")
+        self.quicksave_status.setWordWrap(True)
+        self.quicksave_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.quicksave_status.hide()
+        layout.addWidget(self.quicksave_status)
         footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.pin_on_top = TransparentToggleToolButton(FluentIcon.PIN, surface)
+        self.pin_on_top.setFixedSize(30, 30)
+        self.pin_on_top.setChecked(True)
+        self.pin_on_top.setAccessibleName("Keep spectrum window always on top")
+        self._sync_pin_button_tooltip()
+        self.pin_on_top.toggled.connect(
+            lambda checked: self.set_stay_on_top(checked, user_initiated=True)
+        )
+        footer.addWidget(self.pin_on_top)
         footer.addStretch(1)
         self.close_button = PushButton("Close", surface)
         self.close_button.clicked.connect(self.close)
         footer.addWidget(self.close_button)
         layout.addLayout(footer)
 
+    def _sync_pin_button_tooltip(self) -> None:
+        self.pin_on_top.setToolTip(
+            "Pinned always on top — click to unpin."
+            if self.pin_on_top.isChecked()
+            else "Not pinned — click to keep this window always on top."
+        )
+
+    def set_stay_on_top(self, stay_on_top: bool, *, user_initiated: bool = False) -> None:
+        target = bool(stay_on_top)
+        if user_initiated:
+            self._user_pinned_topmost = target
+        with QSignalBlocker(self.pin_on_top):
+            self.pin_on_top.setChecked(target)
+        self._sync_pin_button_tooltip()
+        current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if current != target:
+            was_visible = self.isVisible()
+            was_minimized = self.isMinimized()
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, target)
+            if was_visible:
+                if was_minimized:
+                    self.showNormal()
+                else:
+                    self.show()
+                _ensure_win32_taskbar_window(self)
+                _apply_win32_topmost(self, topmost=target)
+                self.raise_()
+                self.activateWindow()
+
+    def _on_quicksave_window_selected(self, index: int) -> None:
+        data = self.quicksave_window_span.itemData(index)
+        if data == "custom":
+            with QSignalBlocker(self.quicksave_window_span):
+                fallback = max(0, min(self._quicksave_window_last_index, self.quicksave_window_span.count() - 1))
+                self.quicksave_window_span.setCurrentIndex(fallback)
+            if not self.show_spectrogram.isChecked():
+                self.show_spectrogram.setChecked(True)
+            self.spectrogram_custom_window.setFocus()
+            self.spectrogram_custom_window.selectAll()
+            return
+        self._quicksave_window_last_index = index
+        if isinstance(data, int):
+            if data in (30, 60, 90, 120):
+                self.spectrogram_window_changed.emit(data)
+            else:
+                self.spectrogram_custom_window_requested.emit(f"{data} s")
+
+    def set_rolling_window_seconds(self, seconds: float, label: str) -> None:
+        combo = self.quicksave_window_span
+        rounded = round(seconds)
+        exact_int = rounded if math.isclose(seconds, rounded, abs_tol=1e-6) else None
+        with QSignalBlocker(combo):
+            active_custom_idx = combo.findData("active_custom")
+            if active_custom_idx >= 0:
+                combo.removeItem(active_custom_idx)
+            target_idx = combo.findData(exact_int) if exact_int is not None else -1
+            if target_idx < 0:
+                custom_trigger_idx = combo.findData("custom")
+                insert_at = custom_trigger_idx if custom_trigger_idx >= 0 else combo.count()
+                combo.insertItem(insert_at, label, userData="active_custom")
+                target_idx = insert_at
+            combo.setCurrentIndex(target_idx)
+            self._quicksave_window_last_index = target_idx
+
+    def set_quicksave_summary(self, label: str, tooltip: str) -> None:
+        self._quicksave_idle_label = label or "QuickSave"
+        if not self._quicksave_busy and self.quicksave_button.text() != self._quicksave_idle_label:
+            self.quicksave_button.setText(self._quicksave_idle_label)
+        if self.quicksave_button.toolTip() != tooltip:
+            self.quicksave_button.setToolTip(tooltip)
+
+    def set_quicksave_busy(self, busy: bool) -> None:
+        self._quicksave_busy = bool(busy)
+        self.quicksave_button.setEnabled(not self._quicksave_busy)
+        target = "QuickSaving…" if self._quicksave_busy else self._quicksave_idle_label
+        if self.quicksave_button.text() != target:
+            self.quicksave_button.setText(target)
+
+    def _show_constrained_toast(self, message: str, *, severity: str) -> None:
+        _show_floating_quicksave_toast(
+            self,
+            self.banner,
+            message,
+            severity=severity,
+            bottom_clearance=108 if isinstance(self, _AnritsuSpectrumWindow) else 84,
+        )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        _position_floating_quicksave_toast(
+            self,
+            self.banner,
+            bottom_clearance=108 if isinstance(self, _AnritsuSpectrumWindow) else 84,
+        )
+
+    def set_quicksave_status(
+        self,
+        message: str,
+        *,
+        error: bool = False,
+        severity: str | None = None,
+        tooltip: str = "",
+        notify: bool = False,
+    ) -> None:
+        target_name = "errorText" if error else "muted"
+        if self.quicksave_status.objectName() != target_name:
+            self.quicksave_status.setObjectName(target_name)
+            style = self.quicksave_status.style()
+            if style is not None:
+                style.unpolish(self.quicksave_status)
+                style.polish(self.quicksave_status)
+        self.quicksave_status.setText(message)
+        self.quicksave_status.setToolTip(tooltip or message)
+        self.quicksave_status.setVisible(bool(message))
+        if notify and message:
+            resolved = severity or ("error" if error else "success")
+            self._show_constrained_toast(message, severity=resolved)
+
+    def _on_spectrogram_toggled(self, visible: bool) -> None:
+        self.spectrogram_panel.setVisible(visible)
+        if visible:
+            total = max(self.plot_splitter.height(), 500)
+            self.plot_splitter.setSizes([int(total * 0.52), int(total * 0.48)])
+        self.spectrogram_toggled.emit(visible)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         _ensure_win32_taskbar_window(self)
 
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in {
+            QEvent.Type.ApplicationPaletteChange,
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+        }:
+            self.spectrogram._apply_theme()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.banner.clear_message()
         super().closeEvent(event)
         self.closed.emit()
 
@@ -1533,7 +2548,17 @@ class AnritsuPage(QWidget):
         self._reference_trace: SpectrumTrace | None = None
         self._reference_spectrum: ReferenceSpectrum | None = None
         self._spectrogram_buffer = _SpectrogramBuffer()
+        self._spectrogram_window_seconds: float = 30.0
+        self._spectrogram_swap_axes = False
         self._spectrogram_window: _AnritsuSpectrogramWindow | None = None
+        self._transient_spectrogram_dialog: TransientSpectrogramDialog | None = None
+        self._transient_recording_active = False
+        self._transient_recording_mode: Literal["continuous", "single_sweep"] = "continuous"
+        self._transient_recording_skip_duplicates = True
+        self._transient_recording_stream_owned = False
+        self._transient_recording_resume_live = False
+        self._transient_recording_last_powers: tuple[float, ...] | None = None
+        self._transient_recording_skipped_duplicates = 0
         self._spectrum_window: _AnritsuSpectrumWindow | None = None
         self._trace_diagnostics_dialog: _AnritsuTraceDiagnosticsDialog | None = None
         self._received_trace_count = 0
@@ -1596,7 +2621,16 @@ class AnritsuPage(QWidget):
         self._last_configuration: AnritsuConfigurationSnapshot | None = None
         self._last_advanced_configuration: AdvancedSpectrumSnapshot | None = None
         self._last_signal_generator_snapshot: SignalGeneratorSnapshot | None = None
+        self._last_configuration_recorded_at: datetime | None = None
+        self._last_advanced_recorded_at: datetime | None = None
+        self._last_full_readback_recorded_at: datetime | None = None
+        self._last_sg_recorded_at: datetime | None = None
         self._save_readback_pending = False
+        self._device_state_value: str = (
+            "verified"
+            if getattr(controller, "is_connected", False) is True
+            else "disconnected"
+        )
         self._page_state = (
             AnritsuPageState.IDLE
             if getattr(controller, "is_connected", False) is True
@@ -1617,6 +2651,19 @@ class AnritsuPage(QWidget):
         self._manual_save_target_text = "No append archive selected."
         self._reference_io_busy = False
         self._active_reference_tasks: set[_ReferenceIoTask] = set()
+        self._quicksave_busy = False
+        self._active_quicksave_tasks: set[_QuickSaveTask] = set()
+        self._last_quicksave_result: object | None = None
+        self._continuous_log_controller = _ContinuousLogController(self)
+        self._continuous_log_controller.opened.connect(self._on_continuous_log_opened)
+        self._continuous_log_controller.frame_committed.connect(self._on_continuous_log_frame_committed)
+        self._continuous_log_controller.closed.connect(self._on_continuous_log_closed)
+        self._continuous_log_controller.failed.connect(self._on_continuous_log_failed)
+        self._continuous_log_active = False
+        self._continuous_log_closing = False
+        self._active_continuous_log_path: Path | None = None
+        self._last_continuous_log_result: object | None = None
+        self._continuous_log_committed_frames = 0
         self._reset_manual_archive_after_job = False
         self._narrow_workspace: bool | None = None
         self._wide_peak_count_visible: bool | None = None
@@ -1662,6 +2709,7 @@ class AnritsuPage(QWidget):
         self._sg_output_known = False
         self._sg_configured = False
         self._manual_metadata_provider: Callable[[], tuple[ManualMetadataValue, ...]] | None = None
+        self._station_snapshot_provider: Callable[[], StationParameterSnapshot] | None = None
         self._manual_device_idn_provider: Callable[[], dict[str, str]] | None = None
         self._manual_settings_source_provider: Callable[[], str] | None = None
         self._manual_operator_context_provider: Callable[[], dict[str, object]] | None = None
@@ -2151,7 +3199,7 @@ class AnritsuPage(QWidget):
         for seconds in (30, 60, 90, 120):
             self.spectrogram_window_span.addItem(f"{seconds} s", userData=seconds)
         self.spectrogram_window_span.setToolTip(
-            "Rolling spectrogram history: 30, 60, 90 or 120 seconds."
+            "Quick rolling spectrogram presets; enter any custom duration below (e.g. 600 s, 10 min, 1 h)."
         )
         self.spectrogram_reset_view = PushButton("Reset view", self)
         self.spectrogram_reset_view.setToolTip(
@@ -2161,6 +3209,47 @@ class AnritsuPage(QWidget):
         self.open_spectrogram_window.setToolTip(
             "Open an independent floating spectrogram that shares this buffer and Live session."
         )
+        self.spectrogram_custom_window = LineEdit(self)
+        self.spectrogram_custom_window.setPlaceholderText("Custom, e.g. 600 s, 10 min, 1 h")
+        self.spectrogram_custom_window.setAccessibleName("Custom spectrogram accumulation duration with unit")
+        self.spectrogram_custom_window.setClearButtonEnabled(True)
+        self.spectrogram_apply_window = PushButton("Set", self)
+        self.spectrogram_apply_window.setToolTip("Apply custom rolling accumulation time (1 s to 24 h).")
+        self.spectrogram_apply_window.clicked.connect(
+            lambda: self._apply_custom_spectrogram_window(self.spectrogram_custom_window.text())
+        )
+        self.spectrogram_custom_window.returnPressed.connect(
+            lambda: self._apply_custom_spectrogram_window(self.spectrogram_custom_window.text())
+        )
+        spectrogram_actions_host = QWidget(self)
+        spectrogram_actions_flow = FlowLayout(spectrogram_actions_host, needAni=False, isTight=True)
+        spectrogram_actions_flow.setContentsMargins(0, 0, 0, 0)
+        spectrogram_actions_flow.setHorizontalSpacing(8)
+        spectrogram_actions_flow.setVerticalSpacing(4)
+        self.spectrogram_swap_axes = CheckBox("Swap axes (X ↔ Y)", spectrogram_actions_host)
+        self.spectrogram_swap_axes.setToolTip("Swap horizontal and vertical axes (Frequency ↔ Time).")
+        self.spectrogram_swap_axes.toggled.connect(self._set_spectrogram_swap_axes)
+        self.spectrogram_quicksave_button = PushButton(
+            FluentIcon.SAVE, "QuickSave (30 s)", spectrogram_actions_host
+        )
+        self.spectrogram_quicksave_button.setToolTip(
+            "Snapshots the last 30 s accumulated in the rolling Live spectrogram buffer "
+            "(30 s / 60 s / 90 s / 120 s / Custom up to 24 h), or 1 trace if Live hasn't buffered frames yet, "
+            "plus current trace, active reference, PNG preview, and all connected station device parameters."
+        )
+        self.spectrogram_quicksave_button.clicked.connect(
+            lambda: self._trigger_quicksave(source_window="spectrogram_tab")
+        )
+        self.record_spectrogram_button = PrimaryPushButton("Record N frames && analyze…", spectrogram_actions_host)
+        self.record_spectrogram_button.setToolTip(
+            "Continuously record N frames (e.g. 1000), optionally stream synchronized all-device parameters, "
+            "subtract white-noise ref, cluster/sum similar frames, and export TXT + PNG."
+        )
+        self.record_spectrogram_button.clicked.connect(self._open_transient_spectrogram_dialog)
+        spectrogram_actions_flow.addWidget(self.spectrogram_swap_axes)
+        spectrogram_actions_flow.addWidget(self.spectrogram_quicksave_button)
+        spectrogram_actions_flow.addWidget(self.record_spectrogram_button)
+
         spectrogram_controls.addWidget(BodyLabel("Trace"), 0, 0)
         spectrogram_controls.addWidget(self.spectrogram_source, 0, 1)
         spectrogram_controls.addWidget(
@@ -2169,6 +3258,10 @@ class AnritsuPage(QWidget):
         spectrogram_controls.addWidget(BodyLabel("Window"), 1, 0)
         spectrogram_controls.addWidget(self.spectrogram_window_span, 1, 1)
         spectrogram_controls.addWidget(self.spectrogram_reset_view, 1, 2)
+        spectrogram_controls.addWidget(BodyLabel("Custom"), 2, 0)
+        spectrogram_controls.addWidget(self.spectrogram_custom_window, 2, 1)
+        spectrogram_controls.addWidget(self.spectrogram_apply_window, 2, 2)
+        spectrogram_controls.addWidget(spectrogram_actions_host, 3, 0, 1, 3)
         spectrogram_controls.setColumnStretch(1, 1)
         spectrogram_layout.addLayout(spectrogram_controls)
         self.spectrogram_plot = _AnritsuSpectrogramWidget(self)
@@ -2180,6 +3273,12 @@ class AnritsuPage(QWidget):
         self.spectrogram_status.setObjectName("muted")
         self.spectrogram_status.setWordWrap(True)
         spectrogram_layout.addWidget(self.spectrogram_status)
+        self.spectrogram_quicksave_status = CaptionLabel("", self)
+        self.spectrogram_quicksave_status.setObjectName("muted")
+        self.spectrogram_quicksave_status.setWordWrap(True)
+        self.spectrogram_quicksave_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.spectrogram_quicksave_status.hide()
+        spectrogram_layout.addWidget(self.spectrogram_quicksave_status)
         self.analysis_tabs.addTab(spectrogram_tab, "Spectrogram")
         self.record_spectra = PushButton("Save / record…", self.acquisition_commands)
         self.record_spectra.setProperty("compact", True)
@@ -2290,10 +3389,10 @@ class AnritsuPage(QWidget):
             )
         self.configure_analysis.clicked.connect(self._open_analysis_settings)
         self.spectrogram_source.currentIndexChanged.connect(
-            self._spectrogram_controls_changed
+            self._spectrogram_source_changed
         )
         self.spectrogram_window_span.currentIndexChanged.connect(
-            self._spectrogram_controls_changed
+            self._spectrogram_preset_window_changed
         )
         self.spectrogram_reset_view.clicked.connect(self.spectrogram_plot.reset_view)
         self.spectrogram_reset_view.clicked.connect(self.spectrogram_ranges.fit)
@@ -2410,16 +3509,55 @@ class AnritsuPage(QWidget):
         for first, second in pairwise(chain):
             QWidget.setTabOrder(first, second)
 
-    def _present_floating_window(self, window: QWidget) -> None:
+    def _has_visible_topmost_floating_window(
+        self, *, exclude: QWidget | None = None
+    ) -> bool:
+        candidates: tuple[QWidget | None, ...] = (
+            self._spectrum_window,
+            self._spectrogram_window,
+            self._peak_tracking_window,
+            *tuple(self._additional_peak_trackers),
+        )
+        for candidate in candidates:
+            if candidate is None or candidate is exclude:
+                continue
+            try:
+                if (
+                    candidate.isVisible()
+                    and not candidate.isMinimized()
+                    and bool(candidate.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+                ):
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _present_floating_window(
+        self, window: QWidget, *, sync_topmost: bool = False
+    ) -> None:
         """Show, unminimize, and focus an independent floating window cleanly."""
         host = self.window()
         if host is not None and not host.windowIcon().isNull() and window.windowIcon().isNull():
             window.setWindowIcon(host.windowIcon())
+        current_topmost = bool(window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if sync_topmost:
+            want_topmost = self._has_visible_topmost_floating_window(exclude=window) or bool(
+                getattr(window, "_user_pinned_topmost", False)
+            )
+            setter = getattr(window, "set_stay_on_top", None)
+            if callable(setter):
+                setter(want_topmost)
+            elif current_topmost != want_topmost:
+                window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, want_topmost)
+            final_topmost = want_topmost
+        else:
+            final_topmost = current_topmost
         if window.isMinimized():
             window.showNormal()
         elif not window.isVisible():
             window.show()
         _ensure_win32_taskbar_window(window)
+        _apply_win32_topmost(window, topmost=final_topmost)
         window.raise_()
         window.activateWindow()
 
@@ -2690,9 +3828,13 @@ class AnritsuPage(QWidget):
         self.close_manual_archive = PushButton("Close append session")
         self.close_manual_archive.setProperty("compact", True)
         self.close_manual_archive.setEnabled(False)
+        self.open_transient_from_recording = PushButton("Record N-frame spectrogram && transient analysis…")
+        self.open_transient_from_recording.setProperty("compact", True)
+        self.open_transient_from_recording.clicked.connect(self._open_transient_spectrogram_dialog)
         manual_buttons.addWidget(self.configure_manual_spectrum)
         manual_buttons.addWidget(self.save_manual_spectrum)
         manual_buttons.addWidget(self.close_manual_archive)
+        manual_buttons.addWidget(self.open_transient_from_recording)
         manual_layout.addLayout(manual_buttons)
         save_scroll.setWidget(self.manual_save_card)
         recording_tabs.addTab(save_scroll, "Save current spectrum")
@@ -2779,10 +3921,13 @@ class AnritsuPage(QWidget):
             QTimer.singleShot(0, lambda: self._show_workflow_dialog(dialog))
             return
         host = self.window()
+        flags = dialog.windowFlags()
+        if self._has_visible_topmost_floating_window(exclude=dialog):
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         # Keep native ownership for modal/workflow dialogs (e.g. reference &
         # recording dialogs verified by native-owner regressions).
-        if dialog.parentWidget() is not host:
-            dialog.setParent(host, dialog.windowFlags())
+        if dialog.parentWidget() is not host or dialog.windowFlags() != flags:
+            dialog.setParent(host, flags)
         if dialog is self._reference_dialog_instance:
             preferred = (720, 540)
         elif dialog is self._recording_dialog_instance:
@@ -2793,12 +3938,16 @@ class AnritsuPage(QWidget):
             preferred = (620, 340)
         if dialog.isMinimized():
             dialog.showNormal()
+        anchor: QWidget = host
+        active_window = QApplication.activeWindow()
+        if active_window in {self._spectrum_window, self._spectrogram_window} and active_window is not None:
+            anchor = active_window
         dialog.resize(min(preferred[0], max(420, self.window().width() - 60)),
                       min(preferred[1], max(340, self.window().height() - 80)))
-        screen = host.screen()
+        screen = anchor.screen() or host.screen()
         if screen is not None:
             available = screen.availableGeometry()
-            target = host.frameGeometry().center() - dialog.rect().center()
+            target = anchor.frameGeometry().center() - dialog.rect().center()
             dialog.move(
                 max(available.left(), min(target.x(), available.right() - dialog.width() + 1)),
                 max(available.top(), min(target.y(), available.bottom() - dialog.height() + 1)),
@@ -2806,6 +3955,10 @@ class AnritsuPage(QWidget):
         if dialog.windowHandle() is not None and host.windowHandle() is not None:
             dialog.windowHandle().setTransientParent(host.windowHandle())
         dialog.show()
+        _apply_win32_topmost(
+            dialog,
+            topmost=bool(dialog.windowFlags() & Qt.WindowType.WindowStaysOnTopHint),
+        )
         dialog.raise_()
         dialog.activateWindow()
         if dialog is self._reference_dialog_instance:
@@ -3133,8 +4286,15 @@ class AnritsuPage(QWidget):
                 or any(window.isVisible() for window in self._additional_peak_trackers))
 
     def _spectrogram_preview_active(self):
-        return ((self.analysis_tabs.currentIndex() == 1 and self._preview_page_active())
-                or (self._spectrogram_window is not None and self._spectrogram_window.isVisible()))
+        return (
+            (self.analysis_tabs.currentIndex() == 1 and self._preview_page_active())
+            or (self._spectrogram_window is not None and self._spectrogram_window.isVisible())
+            or (
+                self._spectrum_window is not None
+                and self._spectrum_window.isVisible()
+                and self._spectrum_window.show_spectrogram.isChecked()
+            )
+        )
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -3212,8 +4372,10 @@ class AnritsuPage(QWidget):
             return
         self._spectrogram_filter_outcome = None
         self._spectrogram_filter_error = message
-        self.spectrogram_plot.clear()
-        self.spectrogram_status.setText(f"Filters unavailable: {message}")
+        error_text = f"Filters unavailable: {message}"
+        for plot, status_label in self._active_spectrogram_targets():
+            plot.clear()
+            status_label.setText(error_text)
         self._update_correction_summary()
 
     def _shared_background_changed(self):
@@ -3647,11 +4809,11 @@ class AnritsuPage(QWidget):
     def _show_advanced_spectrum_dialog(self) -> None:
         dialog = self._ensure_advanced_dialog()
         self._update_advanced_availability()
-        self._present_floating_window(dialog)
+        self._present_floating_window(dialog, sync_topmost=True)
 
     def _show_sweep_timing_dialog(self) -> None:
         dialog = self._ensure_sweep_timing_dialog()
-        self._present_floating_window(dialog)
+        self._present_floating_window(dialog, sync_topmost=True)
         self._read_sweep_timing()
 
     def _read_sweep_timing(self) -> None:
@@ -3695,6 +4857,7 @@ class AnritsuPage(QWidget):
 
     def _show_advanced_snapshot(self, snapshot: AdvancedSpectrumSnapshot) -> None:
         self._last_advanced_configuration = snapshot
+        self._last_advanced_recorded_at = datetime.now(UTC)
         if self._advanced_dialog_instance is not None:
             self.advanced_configuration_panel.load_snapshot(snapshot)
         panel = self.configuration_panel
@@ -3821,6 +4984,14 @@ class AnritsuPage(QWidget):
         self._update_advanced_availability()
         self._apply_page_state()
 
+    def set_station_snapshot_provider(
+        self,
+        provider: Callable[[], StationParameterSnapshot] | None,
+    ) -> None:
+        """Bind a non-blocking station-wide cached parameter snapshot provider."""
+
+        self._station_snapshot_provider = provider
+
     def set_manual_archive_context(
         self,
         *,
@@ -3828,6 +4999,7 @@ class AnritsuPage(QWidget):
         device_idn_provider: Callable[[], dict[str, str]] | None = None,
         settings_source_provider: Callable[[], str] | None = None,
         operator_context_provider: Callable[[], dict[str, object]] | None = None,
+        station_snapshot_provider: Callable[[], StationParameterSnapshot] | None = None,
         simulation: bool = False,
     ) -> None:
         """Bind station-wide, already-confirmed values to the manual saver."""
@@ -3837,6 +5009,8 @@ class AnritsuPage(QWidget):
         self._manual_device_idn_provider = device_idn_provider
         self._manual_settings_source_provider = settings_source_provider
         self._manual_operator_context_provider = operator_context_provider
+        if station_snapshot_provider is not None:
+            self._station_snapshot_provider = station_snapshot_provider
         self._manual_simulation = simulation
         self.simulation_badge.setVisible(bool(simulation))
         if self._correction_workspace is not None:
@@ -3873,9 +5047,10 @@ class AnritsuPage(QWidget):
             return False, False, "The eLab save option is currently unavailable."
 
     def manual_metadata_values(self) -> tuple[ManualMetadataValue, ...]:
-        """Expose confirmed Anritsu settings for the manual metadata picker."""
+        """Expose confirmed Anritsu settings for the manual metadata picker and snapshots."""
 
         values: list[ManualMetadataValue] = []
+        seen_keys: set[str] = set()
 
         def add(
             key: str,
@@ -3885,84 +5060,154 @@ class AnritsuPage(QWidget):
             value: float | None,
             *,
             source: str = "Anritsu SCPI readback",
+            recorded_at_utc: datetime | None = None,
         ) -> None:
-            if value is not None:
-                values.append(
-                    ManualMetadataValue(
-                        key=key,
-                        device="Anritsu Spectrum Analyzer",
-                        label=label,
-                        dimension=dimension,
-                        unit=unit,
-                        value_si=float(value),
-                        source=source,
-                    )
+            if value is None or key in seen_keys:
+                return
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                return
+            seen_keys.add(key)
+            values.append(
+                ManualMetadataValue(
+                    key=key,
+                    device="Anritsu Spectrum Analyzer",
+                    label=label,
+                    dimension=dimension,
+                    unit=unit,
+                    value_si=numeric,
+                    source=source,
+                    recorded_at_utc=recorded_at_utc,
                 )
+            )
 
         basic = self._last_configuration
-        if basic is not None:
+        full = self._last_full_readback
+        basic_source = basic if basic is not None else full
+        basic_ts = (
+            self._last_configuration_recorded_at
+            if basic is not None
+            else self._last_full_readback_recorded_at
+        )
+        if basic_source is not None:
+            start_hz = float(basic_source.start_hz)
+            stop_hz = float(basic_source.stop_hz)
+            if full is not None and basic is None:
+                center_hz = float(full.center_hz)
+                span_hz = float(full.span_hz)
+            else:
+                center_hz = 0.5 * (start_hz + stop_hz)
+                span_hz = stop_hz - start_hz
             add(
                 "anritsu.spectrum.start_frequency_hz",
                 "Anritsu · start frequency",
                 DIMENSION_FREQUENCY,
                 "Hz",
-                basic.start_hz,
+                start_hz,
+                recorded_at_utc=basic_ts,
             )
             add(
                 "anritsu.spectrum.stop_frequency_hz",
                 "Anritsu · stop frequency",
                 DIMENSION_FREQUENCY,
                 "Hz",
-                basic.stop_hz,
+                stop_hz,
+                recorded_at_utc=basic_ts,
+            )
+            add(
+                "anritsu.spectrum.center_frequency_hz",
+                "Anritsu · center frequency",
+                DIMENSION_FREQUENCY,
+                "Hz",
+                center_hz,
+                recorded_at_utc=basic_ts,
+            )
+            add(
+                "anritsu.spectrum.span_hz",
+                "Anritsu · frequency span",
+                DIMENSION_FREQUENCY,
+                "Hz",
+                span_hz,
+                recorded_at_utc=basic_ts,
             )
             add(
                 "anritsu.spectrum.reference_level_dbm",
                 "Anritsu · reference level",
                 DIMENSION_DBM,
                 "dBm",
-                basic.reference_level_dbm,
+                basic_source.reference_level_dbm,
+                recorded_at_utc=basic_ts,
             )
             add(
                 "anritsu.spectrum.points_count",
                 "Anritsu · sweep points",
                 None,
                 "count",
-                basic.points,
+                basic_source.points,
+                recorded_at_utc=basic_ts,
             )
+
         advanced = self._last_advanced_configuration
-        if advanced is not None:
+        adv_source = advanced if advanced is not None else full
+        adv_ts = (
+            self._last_advanced_recorded_at
+            if advanced is not None
+            else self._last_full_readback_recorded_at
+        )
+        adv_label = (
+            "Anritsu advanced SCPI readback"
+            if advanced is not None
+            else "Anritsu full SCPI readback"
+        )
+        if adv_source is not None:
             add(
                 "anritsu.spectrum.rbw_hz",
                 "Anritsu · RBW",
                 DIMENSION_FREQUENCY,
                 "Hz",
-                advanced.rbw_hz if not advanced.rbw_auto else None,
-                source="Anritsu advanced SCPI readback",
+                adv_source.rbw_hz,
+                source=adv_label,
+                recorded_at_utc=adv_ts,
             )
             add(
                 "anritsu.spectrum.vbw_hz",
                 "Anritsu · VBW",
                 DIMENSION_FREQUENCY,
                 "Hz",
-                advanced.vbw_hz,
-                source="Anritsu advanced SCPI readback",
+                adv_source.vbw_hz,
+                source=adv_label,
+                recorded_at_utc=adv_ts,
             )
             add(
                 "anritsu.spectrum.attenuation_db",
                 "Anritsu · attenuation",
                 DIMENSION_DB,
                 "dB",
-                advanced.attenuation_db if not advanced.attenuation_auto else None,
-                source="Anritsu advanced SCPI readback",
+                adv_source.attenuation_db,
+                source=adv_label,
+                recorded_at_utc=adv_ts,
             )
             add(
                 "anritsu.spectrum.sweep_time_s",
                 "Anritsu · sweep time",
                 DIMENSION_TIME,
                 "s",
-                advanced.sweep_time_s if not advanced.sweep_time_auto else None,
-                source="Anritsu advanced SCPI readback",
+                adv_source.sweep_time_s,
+                source=adv_label,
+                recorded_at_utc=adv_ts,
             )
+
+        if full is not None and full.average_count >= 1:
+            add(
+                "anritsu.spectrum.average_count",
+                "Anritsu · average count",
+                None,
+                "count",
+                full.average_count,
+                source="Anritsu full SCPI readback",
+                recorded_at_utc=self._last_full_readback_recorded_at,
+            )
+
         generator = self._last_signal_generator_snapshot
         if generator is not None:
             add(
@@ -3972,6 +5217,7 @@ class AnritsuPage(QWidget):
                 "Hz",
                 generator.frequency_hz,
                 source="Anritsu signal-generator readback",
+                recorded_at_utc=self._last_sg_recorded_at,
             )
             add(
                 "anritsu.sg.power_dbm",
@@ -3980,14 +5226,167 @@ class AnritsuPage(QWidget):
                 "dBm",
                 generator.power_dbm,
                 source="Anritsu signal-generator readback",
+                recorded_at_utc=self._last_sg_recorded_at,
             )
         return tuple(values)
 
+    def station_state_snapshot(self) -> DeviceStateSnapshot:
+        """Return a non-blocking cached state & parameter snapshot for Anritsu MS2830A."""
+
+        basic = self._last_configuration
+        advanced = self._last_advanced_configuration
+        full = self._last_full_readback
+        adv_source = advanced if advanced is not None else full
+        generator = self._last_signal_generator_snapshot
+
+        instrument_mode = (
+            (advanced.instrument_mode if advanced is not None else "")
+            or (basic.instrument_mode if basic is not None else "")
+            or (full.instrument_mode if full is not None else "")
+            or None
+        )
+        if advanced is not None:
+            vbw_mode: str | None = advanced.vbw_mode
+            vbw_auto: bool | None = advanced.vbw_mode == "auto"
+            vbw_filter_mode: str | None = advanced.vbw_filter_mode or (
+                full.vbw_mode if full is not None else None
+            )
+        elif full is not None:
+            vbw_auto = bool(full.vbw_auto)
+            vbw_mode = "auto" if full.vbw_auto else ("off" if full.vbw_hz is None else "manual")
+            vbw_filter_mode = full.vbw_mode or None
+        else:
+            vbw_auto = None
+            vbw_mode = None
+            vbw_filter_mode = None
+
+        sg_output_enabled: bool | None = (
+            bool(self._sg_output_enabled)
+            if self._sg_output_known
+            else (bool(generator.output_enabled) if generator is not None else None)
+        )
+        cleanup_modes = self._selected_cleanup_modes()
+
+        attributes: dict[str, str | bool | int | float | None] = {
+            "page_state": self._page_state.value,
+            "instrument_mode": instrument_mode,
+            "detector": str(adv_source.detector) if adv_source is not None else None,
+            "rbw_auto": bool(adv_source.rbw_auto) if adv_source is not None else None,
+            "vbw_auto": vbw_auto,
+            "vbw_mode": vbw_mode,
+            "vbw_filter_mode": vbw_filter_mode,
+            "attenuation_auto": bool(adv_source.attenuation_auto) if adv_source is not None else None,
+            "sweep_time_auto": bool(adv_source.sweep_time_auto) if adv_source is not None else None,
+            "preamplifier_enabled": bool(adv_source.preamplifier_enabled) if adv_source is not None else None,
+            "continuous_sweep": bool(full.continuous_sweep) if full is not None else None,
+            "timing_context": (
+                str(adv_source.timing_context)
+                if adv_source is not None and adv_source.timing_context is not None
+                else None
+            ),
+            "sg.output_enabled": sg_output_enabled,
+            "sg.configured": bool(self._sg_configured),
+            "sg.instrument_mode": str(generator.instrument_mode) if generator is not None else None,
+            "reference_active": bool(self._reference_trace is not None),
+            "reference_operation": str(self.reference_operation.currentData() or "none"),
+            "spectrogram_source": str(self.spectrogram_source.currentData() or "raw"),
+            "spectrogram_window_s": float(self._spectrogram_window_seconds),
+            "cleanup_filters": ",".join(cleanup_modes) if cleanup_modes else "none",
+        }
+        return DeviceStateSnapshot(
+            device_id="anritsu",
+            device_label="Anritsu MS2830A",
+            connection_state=self._device_state_value or self._page_state.value,
+            captured_at_utc=datetime.now(UTC),
+            idn=self._device_idn,
+            numeric_values=self.manual_metadata_values(),
+            attributes=attributes,
+        )
+
+    def _active_sample_directory(self) -> Path:
+        sample_dir = getattr(self, "_manual_sample_directory", None)
+        if sample_dir is not None:
+            return Path(sample_dir)
+        return Path(
+            str(self._station_settings.storage.get("output_directory", "./measurements"))
+        ).expanduser()
+
+    def _collect_station_parameter_snapshot(self) -> StationParameterSnapshot:
+        """Collect a complete non-blocking station snapshot across all connected devices."""
+
+        provider = self._station_snapshot_provider
+        if provider is not None:
+            try:
+                snapshot = provider()
+                if isinstance(snapshot, StationParameterSnapshot):
+                    return snapshot
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                self.status.emit(f"Station snapshot provider unavailable: {exc}")
+
+        now = datetime.now(UTC)
+        anritsu_snapshot = self.station_state_snapshot()
+        devices: list[DeviceStateSnapshot] = [anritsu_snapshot]
+        seen_devices = {anritsu_snapshot.device_id}
+        seen_keys = {item.key for item in anritsu_snapshot.numeric_values}
+
+        if self._manual_metadata_provider is not None:
+            try:
+                extra_values = tuple(self._manual_metadata_provider())
+            except (OSError, RuntimeError, TypeError, ValueError):
+                extra_values = ()
+            grouped: dict[str, tuple[str, list[ManualMetadataValue]]] = {}
+            for item in extra_values:
+                if item.key in seen_keys:
+                    continue
+                seen_keys.add(item.key)
+                prefix = item.key.split(".", 1)[0].strip().lower()
+                raw_id = prefix or re.sub(r"[^a-z0-9_]+", "_", item.device.lower()).strip("_") or "device"
+                if raw_id in seen_devices:
+                    continue
+                grouped.setdefault(raw_id, (item.device, []))[1].append(item)
+            idns: dict[str, str] = {}
+            if self._manual_device_idn_provider is not None:
+                try:
+                    idns = dict(self._manual_device_idn_provider())
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    idns = {}
+            for device_id, (device_label, items) in sorted(grouped.items()):
+                devices.append(
+                    DeviceStateSnapshot(
+                        device_id=device_id,
+                        device_label=device_label,
+                        connection_state="cached",
+                        captured_at_utc=now,
+                        idn=str(idns.get(device_id, "") or ""),
+                        numeric_values=tuple(items),
+                    )
+                )
+
+        operator_context: dict[str, object] = {}
+        if self._manual_operator_context_provider is not None:
+            try:
+                operator_context = deepcopy(dict(self._manual_operator_context_provider()))
+            except (OSError, RuntimeError, TypeError, ValueError):
+                operator_context = {}
+
+        return StationParameterSnapshot(
+            captured_at_utc=now,
+            schema_version=1,
+            simulation=bool(self._manual_simulation),
+            sample_target=deepcopy(dict(getattr(self, "_manual_sample_target", {}) or {})),
+            operator_context=operator_context,
+            devices=tuple(devices),
+        )
+
     def _device_state_changed(self, state: str) -> None:
+        self._device_state_value = str(state or "unknown")
         if state == "disconnected":
             self._sg_configured = False
             self._set_sg_output_state(None)
             self._last_advanced_configuration = None
+            self._last_full_readback = None
+            self._last_advanced_recorded_at = None
+            self._last_full_readback_recorded_at = None
             self._set_page_state(AnritsuPageState.DISCONNECTED)
         elif state in {"fault", "unknown"}:
             self._set_sg_output_state(None)
@@ -4207,6 +5606,7 @@ class AnritsuPage(QWidget):
         )
         self._update_advanced_availability()
         self._update_manual_save_controls()
+        self._sync_transient_dialog_availability()
 
         self._sync_floating_live_controls()
 
@@ -4368,6 +5768,7 @@ class AnritsuPage(QWidget):
                     instrument_mode=str(spectrum.get("instrument_mode", "RUN ENGINE")),
                 )
                 self._last_configuration = snapshot
+                self._last_configuration_recorded_at = datetime.now(UTC)
                 self.configuration_panel.load_snapshot(snapshot)
 
         advanced = self._execution_actual(device_state, "advanced_spectrum")
@@ -4530,6 +5931,10 @@ class AnritsuPage(QWidget):
                 self._stop_rolling_average()
             if self._averaging_active:
                 self._finish_temporal_averaging(resume_live=False)
+            if self._transient_recording_active:
+                self._stop_transient_recording(completed=False, resume_live=False, release_stream=False)
+            self._transient_recording_stream_owned = False
+            self._transient_recording_resume_live = False
             self._resume_live_after_averaging = False
             self.live.setText("Start Live")
             if self._page_state not in {AnritsuPageState.DISCONNECTED, AnritsuPageState.ERROR}:
@@ -4605,7 +6010,7 @@ class AnritsuPage(QWidget):
                 self._latest_trace,
                 received_frame=self._received_trace_count,
             )
-        self._present_floating_window(dialog)
+        self._present_floating_window(dialog, sync_topmost=True)
 
     def _trace_diagnostics_closed(self) -> None:
         self._trace_diagnostics_dialog = None
@@ -4690,7 +6095,7 @@ class AnritsuPage(QWidget):
         dialog.finished.connect(lambda _res, dlg=dialog: self._clear_readback_dialog(dlg))
         dialog.destroyed.connect(lambda _obj=None, dlg=dialog: self._clear_readback_dialog(dlg))
         self._readback_dialog = dialog
-        self._present_floating_window(dialog)
+        self._present_floating_window(dialog, sync_topmost=True)
 
     def _current_form_comparison_values(self) -> dict[str, object]:
         try:
@@ -4844,8 +6249,11 @@ class AnritsuPage(QWidget):
             instrument_mode=readback.instrument_mode,
             timing_context=readback.timing_context,
         )
+        now_utc = self._last_full_readback_recorded_at or datetime.now(UTC)
         self._last_configuration = basic
         self._last_advanced_configuration = advanced
+        self._last_configuration_recorded_at = now_utc
+        self._last_advanced_recorded_at = now_utc
         self._confirm_settings_readback()
 
     def _confirm_settings_readback(self) -> None:
@@ -4911,6 +6319,8 @@ class AnritsuPage(QWidget):
         self._live_transition_pending = True
         if self._averaging_active:
             self._finish_temporal_averaging(resume_live=False)
+        if self._transient_recording_active:
+            self._stop_transient_recording(completed=False, resume_live=False, release_stream=False)
         if self._correction_workspace_running():
             self.correction_workspace.stop_acquisition()
         if self._page_state is AnritsuPageState.DISCONNECTED:
@@ -4931,6 +6341,8 @@ class AnritsuPage(QWidget):
         self._fetch_pending = False
         self._fetch_started_monotonic = None
         self._apply_page_state()
+        if self._transient_recording_active and not self._live_transition_pending:
+            QTimer.singleShot(0, self._request_next_transient_frame)
         return True
 
     def _retry_manual_current_trace(self) -> None:
@@ -5105,6 +6517,9 @@ class AnritsuPage(QWidget):
         self.spectrogram_source.setItemText(self.spectrogram_source.findData("raw"), label)
         if self._spectrogram_window is not None:
             source = self._spectrogram_window.source
+            source.setItemText(source.findData("raw"), label)
+        if self._spectrum_window is not None:
+            source = self._spectrum_window.spectrogram_source
             source.setItemText(source.findData("raw"), label)
         if self._timer.isActive():
             self._set_live_indicator("on")
@@ -5713,6 +7128,10 @@ class AnritsuPage(QWidget):
             self._spectrum_window.status.setText(
                 "Mirrors completed traces and shares the main Live session."
             )
+            self._spectrum_window.spectrogram.clear()
+            self._spectrum_window.spectrogram_status.setText(
+                "Start Live to accumulate a rolling spectrogram."
+            )
         if self._spectrogram_window is not None:
             self._spectrogram_window.spectrogram.clear()
             self._spectrogram_window.status.setText(
@@ -6024,6 +7443,11 @@ class AnritsuPage(QWidget):
             self._correction_workspace.set_measurement_directory(
                 directory / "baselines" if directory is not None else None
             )
+        if self._transient_spectrogram_dialog is not None:
+            self._transient_spectrogram_dialog.set_default_directory(
+                directory
+                or Path(str(self._station_settings.storage.get("output_directory", "./measurements"))).expanduser()
+            )
         self._manual_save_options = None
         self._manual_archive_last_path = None
         self._manual_last_mode = None
@@ -6300,6 +7724,8 @@ class AnritsuPage(QWidget):
             self.set_sample_measurement_context(*pending)
 
     def prepare_manual_archive_shutdown(self) -> bool:
+        if self._quicksave_busy or self._active_quicksave_tasks:
+            return False
         if self._manual_archive_thread is not None:
             return False
         if self._manual_archive is not None and self._manual_archive.active_path is not None:
@@ -6353,6 +7779,10 @@ class AnritsuPage(QWidget):
             self._manual_trace_deadline_monotonic = None
             if self._averaging_active:
                 self._finish_temporal_averaging(resume_live=False)
+            if self._transient_recording_active:
+                self._stop_transient_recording(completed=False, resume_live=False, release_stream=False)
+            self._transient_recording_stream_owned = False
+            self._transient_recording_resume_live = False
             self._resume_live_after_averaging = False
             self._live_transition_pending = False
             self.live.setText("Start Live")
@@ -6372,6 +7802,7 @@ class AnritsuPage(QWidget):
             result, AnritsuFullConfigurationReadback
         ):
             self._last_full_readback = result
+            self._last_full_readback_recorded_at = datetime.now(UTC)
             self.status.emit("Anritsu full configuration read from instrument")
             if self._save_readback_pending:
                 self._save_readback_pending = False
@@ -6382,6 +7813,7 @@ class AnritsuPage(QWidget):
             result, AnritsuConfigurationSnapshot
         ):
             self._last_configuration = result
+            self._last_configuration_recorded_at = datetime.now(UTC)
             self._set_frequency_bounds(result.start_hz, result.stop_hz)
             self.reference.setText(f"{result.reference_level_dbm:.9g} dBm")
             point_index = self.points.findData(result.points)
@@ -6464,6 +7896,7 @@ class AnritsuPage(QWidget):
             "configure_signal_generator",
         } and isinstance(result, SignalGeneratorSnapshot):
             self._last_signal_generator_snapshot = result
+            self._last_sg_recorded_at = datetime.now(UTC)
             self._show_signal_generator_snapshot(result)
             self._sg_configured = operation == "configure_signal_generator"
             self._apply_page_state()
@@ -6478,6 +7911,7 @@ class AnritsuPage(QWidget):
             )
         elif operation == "configure" and isinstance(result, AnritsuConfigurationSnapshot):
             self._last_advanced_configuration = None
+            self._last_full_readback = None
             if self._sweep_timing_dialog_instance is not None:
                 self._sweep_timing_dialog.reset_readback()
             self._pending_after_spectrum_configuration = None
@@ -6497,6 +7931,11 @@ class AnritsuPage(QWidget):
                 if self._averaging_destination == "reference":
                     self._live_transition_pending = False
                     self._request_next_average_frame()
+                return
+            if self._transient_recording_stream_owned:
+                self._live_transition_pending = False
+                if self._transient_recording_active:
+                    self._request_next_transient_frame()
                 return
             self._live_transition_pending = False
             resumed = self._resume_live_after_averaging
@@ -6524,8 +7963,13 @@ class AnritsuPage(QWidget):
         elif operation == "stop_live":
             requested_stop = self._live_transition_pending
             self._live_transition_pending = False
+            self._fetch_pending = False
+            self._fetch_started_monotonic = None
+            self._pending_fetch_discard = None
             reference_stopped = self._reference_stream_owned
             self._reference_stream_owned = False
+            transient_stopped = self._transient_recording_stream_owned
+            self._transient_recording_stream_owned = False
             self._synchronized_live = False
             if not requested_stop:
                 self._apply_page_state()
@@ -6533,7 +7977,7 @@ class AnritsuPage(QWidget):
             self.live.setText("Start Live")
             self._set_live_indicator("off")
             self._set_page_state(AnritsuPageState.IDLE)
-            if reference_stopped:
+            if reference_stopped or transient_stopped:
                 return
             self.info.setText("Live stopped.")
             self.status.emit("Anritsu Live stopped")
@@ -6541,7 +7985,13 @@ class AnritsuPage(QWidget):
             self._fetch_pending = False
             self._fetch_started_monotonic = None
             self._pending_fetch_discard = None
-            if self._averaging_active:
+            if self._transient_recording_active:
+                if self._transient_spectrogram_dialog is not None:
+                    self._transient_spectrogram_dialog.note_waiting_for_sweep(
+                        "waiting for completed Trigger/Gate sweep…"
+                    )
+                QTimer.singleShot(self.refresh.value(), self._request_next_transient_frame)
+            elif self._averaging_active:
                 QTimer.singleShot(self.refresh.value(), self._request_next_average_frame)
             elif self._resume_live_after_averaging:
                 self.toggle_live()
@@ -6554,12 +8004,18 @@ class AnritsuPage(QWidget):
                 self._pending_fetch_discard = None
                 self._fetch_started_monotonic = None
                 self._apply_page_state()
-                if self._averaging_active:
+                if self._transient_recording_active:
+                    self._request_next_transient_frame()
+                elif self._averaging_active:
                     self._request_next_average_frame()
                 elif self._resume_live_after_averaging:
                     self.toggle_live()
                 return
-            if self._instrument_live_target is not None and not self._averaging_active:
+            if (
+                self._instrument_live_target is not None
+                and not self._averaging_active
+                and not self._transient_recording_active
+            ):
                 self._fetch_started_monotonic = None
                 return
             if self._instrument_reference_target is not None:
@@ -6584,7 +8040,9 @@ class AnritsuPage(QWidget):
                 )
                 self.status.emit("Anritsu single-reference acquisition completed")
                 return
-            if self._averaging_active:
+            if self._transient_recording_active:
+                self._handle_transient_recorded_frame(operation, result, finished)
+            elif self._averaging_active:
                 self._handle_temporal_frame(operation, result, finished)
             else:
                 if (self._rolling_average is not None and self._timer.isActive()
@@ -6606,12 +8064,18 @@ class AnritsuPage(QWidget):
         if self._pending_fetch_discard is not None:
             self._pending_fetch_discard = None
             self._apply_page_state()
-            self._request_next_average_frame()
+            if self._transient_recording_active:
+                QTimer.singleShot(0, self._request_next_transient_frame)
+            else:
+                self._request_next_average_frame()
             return
         live = operation == "instrument_average_live"
         target = self._instrument_live_target if live else self._instrument_reference_target
         if target is None or self._execution_controlled or (live and not self._timer.isActive()):
-            self._request_next_average_frame()
+            if self._transient_recording_active:
+                QTimer.singleShot(0, self._request_next_transient_frame)
+            else:
+                self._request_next_average_frame()
             return
         try:
             trace = result.trace
@@ -6649,6 +8113,10 @@ class AnritsuPage(QWidget):
                 self._background_config_timer.stop()
                 self._reset_live_average_history()
             self._last_full_readback, self._last_configuration, self._last_advanced_configuration = full, basic, advanced
+            now_utc = datetime.now(UTC)
+            self._last_full_readback_recorded_at = now_utc
+            self._last_configuration_recorded_at = now_utc
+            self._last_advanced_recorded_at = now_utc
         self._set_reference(self._build_reference(trace, kind="averaged", count=result.count))
         self._set_average_progress(result.count, f"{result.count} sweeps", maximum=result.count)
         message = (f"Anritsu reference average · {result.count} sweeps · "
@@ -7276,7 +8744,7 @@ class AnritsuPage(QWidget):
             self._detected_peaks,
             method=self._peak_measurement_method(),
         )
-        self._present_floating_window(dialog)
+        self._present_floating_window(dialog, sync_topmost=True)
 
     def _plot_peak_selected(self, index: int) -> None:
         if self._peak_table_dialog is None:
@@ -7455,22 +8923,187 @@ class AnritsuPage(QWidget):
         combo.setCurrentIndex(index)
         combo.blockSignals(previous)
 
-    def _spectrogram_controls_changed(self, *_args: object) -> None:
+    @staticmethod
+    def _set_checkbox_checked(checkbox: CheckBox, checked: bool) -> None:
+        target = bool(checked)
+        if checkbox.isChecked() == target:
+            return
+        previous = checkbox.blockSignals(True)
+        checkbox.setChecked(target)
+        checkbox.blockSignals(previous)
+
+    @staticmethod
+    def _set_line_edit_text(edit: LineEdit, text: str) -> None:
+        if edit.text() == text:
+            return
+        previous = edit.blockSignals(True)
+        edit.setText(text)
+        edit.blockSignals(previous)
+
+    @staticmethod
+    def _format_spectrogram_window_label(seconds: float) -> str:
+        value = float(seconds)
+        if value <= 120.0:
+            if math.isclose(value, round(value), abs_tol=1e-6):
+                return f"{round(value)} s"
+            return f"{value:.3g} s"
+        if value >= 3600.0 and math.isclose(value % 3600.0, 0.0, abs_tol=1e-6):
+            return f"{round(value / 3600.0)} h"
+        if math.isclose(value % 60.0, 0.0, abs_tol=1e-6):
+            return f"{round(value / 60.0)} min"
+        if math.isclose(value, round(value), abs_tol=1e-6):
+            return f"{round(value)} s"
+        return f"{value:.6g} s"
+
+    @staticmethod
+    def _format_buffered_span_label(seconds: float) -> str:
+        value = max(0.0, float(seconds))
+        if value < 120.0:
+            if math.isclose(value, round(value), abs_tol=0.05):
+                return f"{round(value)} s"
+            return f"{value:.1f} s"
+        if value < 3600.0:
+            minutes = value / 60.0
+            if math.isclose(minutes, round(minutes), abs_tol=0.05):
+                return f"{round(minutes)} min"
+            return f"{minutes:.1f} min"
+        hours = value / 3600.0
+        if math.isclose(hours, round(hours), abs_tol=0.02):
+            return f"{round(hours)} h"
+        return f"{hours:.2g} h"
+
+    _LONG_DURATION_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"^\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*(min|hr|h)\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _parse_custom_spectrogram_window(cls, text: str) -> float:
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Enter an accumulation time with a unit, e.g. 600 s, 10 min, or 1 h.")
+        match = cls._LONG_DURATION_RE.match(cleaned)
+        if match is not None:
+            numeric_text, unit_text = match.groups()
+            unit_lower = unit_text.lower()
+            scale = 60.0 if unit_lower == "min" else 3600.0
+            seconds = float(numeric_text.replace(",", ".")) * scale
+        else:
+            seconds = float(parse_quantity(cleaned, DIMENSION_TIME).si_value)
+        max_s = _SpectrogramBuffer.MAX_CUSTOM_WINDOW_S
+        if not math.isfinite(seconds) or not 1.0 <= seconds <= max_s:
+            raise ValueError(
+                f"Accumulation time must be between 1 s and {int(max_s // 3600)} h ({int(max_s)} s)."
+            )
+        return seconds
+
+    def _active_spectrogram_targets(self) -> list[tuple[_AnritsuSpectrogramWidget, CaptionLabel]]:
+        targets: list[tuple[_AnritsuSpectrogramWidget, CaptionLabel]] = [
+            (self.spectrogram_plot, self.spectrogram_status)
+        ]
+        if self._spectrogram_window is not None:
+            targets.append((self._spectrogram_window.spectrogram, self._spectrogram_window.status))
+        if self._spectrum_window is not None and self._spectrum_window.show_spectrogram.isChecked():
+            targets.append((self._spectrum_window.spectrogram, self._spectrum_window.spectrogram_status))
+        return targets
+
+    def _sync_spectrogram_controls(self) -> None:
         source = str(self.spectrogram_source.currentData() or "raw")
-        window_s = int(self.spectrogram_window_span.currentData() or 30)
+        raw_text = self.spectrogram_source.itemText(self.spectrogram_source.findData("raw"))
+        window_s = float(self._spectrogram_window_seconds)
+        rounded_s = round(window_s)
+        preset_int = (
+            rounded_s
+            if math.isclose(window_s, rounded_s, abs_tol=1e-6)
+            and rounded_s in (30, 60, 90, 120)
+            else None
+        )
+        custom_text = "" if preset_int is not None else self._format_spectrogram_window_label(window_s)
+        swapped = bool(self._spectrogram_swap_axes)
+
+        if preset_int is not None:
+            self._set_combo_data(self.spectrogram_window_span, preset_int)
+        self._set_line_edit_text(self.spectrogram_custom_window, custom_text)
+        self._set_checkbox_checked(self.spectrogram_swap_axes, swapped)
+        self.spectrogram_plot.set_swap_axes(swapped)
+
         floating = self._spectrogram_window
         if floating is not None:
+            floating.source.setItemText(floating.source.findData("raw"), raw_text)
             self._set_combo_data(floating.source, source)
-            self._set_combo_data(floating.window_span, window_s)
+            if preset_int is not None:
+                self._set_combo_data(floating.window_span, preset_int)
+            self._set_line_edit_text(floating.custom_window, custom_text)
+            self._set_checkbox_checked(floating.swap_axes, swapped)
+            floating.spectrogram.set_swap_axes(swapped)
+
+        spectrum_win = self._spectrum_window
+        if spectrum_win is not None:
+            spectrum_win.spectrogram_source.setItemText(
+                spectrum_win.spectrogram_source.findData("raw"), raw_text
+            )
+            self._set_combo_data(spectrum_win.spectrogram_source, source)
+            if preset_int is not None:
+                self._set_combo_data(spectrum_win.spectrogram_window_span, preset_int)
+            spectrum_win.set_rolling_window_seconds(
+                window_s, self._format_spectrogram_window_label(window_s)
+            )
+            self._set_line_edit_text(spectrum_win.spectrogram_custom_window, custom_text)
+            self._set_checkbox_checked(spectrum_win.spectrogram_swap_axes, swapped)
+            spectrum_win.spectrogram.set_swap_axes(swapped)
+
+        self._sync_quicksave_button_summary()
+
+    def _spectrogram_source_changed(self, *_args: object) -> None:
+        self._sync_spectrogram_controls()
         self._refresh_spectrogram_display()
+
+    def _spectrogram_preset_window_changed(self, *_args: object) -> None:
+        window_s = int(self.spectrogram_window_span.currentData() or 30)
+        self._spectrogram_window_seconds = float(window_s)
+        self._spectrogram_buffer.set_max_window_s(self._spectrogram_window_seconds)
+        self._sync_spectrogram_controls()
+        self._refresh_spectrogram_display()
+
+    def _spectrogram_controls_changed(self, *_args: object) -> None:
+        self._spectrogram_preset_window_changed()
 
     def _floating_spectrogram_source_changed(self, source: str) -> None:
         self._set_combo_data(self.spectrogram_source, source)
-        self._spectrogram_controls_changed()
+        self._spectrogram_source_changed()
 
     def _floating_spectrogram_window_changed(self, window_s: int) -> None:
         self._set_combo_data(self.spectrogram_window_span, window_s)
-        self._spectrogram_controls_changed()
+        self._spectrogram_preset_window_changed()
+
+    def _apply_custom_spectrogram_window(self, text: str) -> None:
+        try:
+            seconds = self._parse_custom_spectrogram_window(text)
+        except (QuantityError, ValueError) as exc:
+            message = f"Invalid spectrogram window: {exc}"
+            for _plot, status_label in self._active_spectrogram_targets():
+                status_label.setText(message)
+            self.status.emit(message)
+            return
+        self._spectrogram_window_seconds = seconds
+        self._spectrogram_buffer.set_max_window_s(seconds)
+        self._sync_spectrogram_controls()
+        self._refresh_spectrogram_display()
+        self.status.emit(
+            f"Anritsu spectrogram accumulation window set to {self._format_spectrogram_window_label(seconds)}"
+        )
+
+    def _set_spectrogram_swap_axes(self, swapped: bool) -> None:
+        self._spectrogram_swap_axes = bool(swapped)
+        self.spectrogram_ranges.set_swapped(self._spectrogram_swap_axes)
+        self._sync_spectrogram_controls()
+        self.spectrogram_ranges.fit()
+        self._refresh_spectrogram_display()
+
+    def _floating_spectrum_spectrogram_toggled(self, visible: bool) -> None:
+        if visible:
+            self._sync_spectrogram_controls()
+            self._refresh_spectrogram_display()
 
     def _open_spectrogram_window(self) -> None:
         if self._spectrogram_window is None:
@@ -7481,19 +9114,23 @@ class AnritsuPage(QWidget):
             floating.window_changed.connect(
                 self._floating_spectrogram_window_changed
             )
+            floating.custom_window_requested.connect(
+                self._apply_custom_spectrogram_window
+            )
+            floating.swap_axes_changed.connect(
+                self._set_spectrogram_swap_axes
+            )
+            floating.quicksave_requested.connect(
+                lambda: self._trigger_quicksave(source_window="spectrogram_floating")
+            )
+            floating.record_requested.connect(
+                self._open_transient_spectrogram_dialog
+            )
             floating.closed.connect(self._spectrogram_window_closed)
+            floating.set_quicksave_busy(self._quicksave_busy)
             self._spectrogram_window = floating
         floating = self._spectrogram_window
-        floating.source.setItemText(
-            floating.source.findData("raw"), self.spectrogram_source.itemText(self.spectrogram_source.findData("raw")),
-        )
-        self._set_combo_data(
-            floating.source, self.spectrogram_source.currentData() or "raw"
-        )
-        self._set_combo_data(
-            floating.window_span,
-            int(self.spectrogram_window_span.currentData() or 30),
-        )
+        self._sync_spectrogram_controls()
         self._present_floating_window(floating)
         self._refresh_spectrogram_display()
 
@@ -7502,6 +9139,727 @@ class AnritsuPage(QWidget):
         self._spectrogram_window = None
         if floating is not None:
             floating.deleteLater()
+
+    def _open_transient_spectrogram_dialog(self) -> None:
+        default_dir = self._active_sample_directory()
+        if self._transient_spectrogram_dialog is None:
+            dialog = TransientSpectrogramDialog(
+                self,
+                default_directory=default_dir,
+                stay_on_top=self._has_visible_topmost_floating_window(),
+            )
+            dialog.set_quicksave_managed(True)
+            dialog.recording_start_requested.connect(self._start_transient_recording)
+            dialog.recording_stop_requested.connect(self._stop_transient_recording)
+            dialog.import_live_buffer_requested.connect(self._import_live_buffer_to_transient_dialog)
+            dialog.use_anritsu_reference_requested.connect(self._send_anritsu_reference_to_transient_dialog)
+            dialog.quicksave_requested.connect(self._quicksave_from_transient_dialog)
+            dialog.closed.connect(self._transient_spectrogram_dialog_closed)
+            dialog.set_quicksave_busy(self._quicksave_busy)
+            self._transient_spectrogram_dialog = dialog
+        dialog = self._transient_spectrogram_dialog
+        dialog.set_default_directory(default_dir)
+        self._sync_transient_dialog_availability()
+        self._present_floating_window(dialog, sync_topmost=True)
+
+    def _transient_spectrogram_dialog_closed(self) -> None:
+        if self._transient_recording_active:
+            self._stop_transient_recording(completed=False, resume_live=True)
+        dialog = self._transient_spectrogram_dialog
+        self._transient_spectrogram_dialog = None
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _send_anritsu_reference_to_transient_dialog(self) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None:
+            return
+        trace = self._reference_trace
+        if trace is None:
+            dialog.banner.show_message(
+                "Capture or load a Reference spectrum on the Anritsu page first.",
+                severity="warning",
+            )
+            return
+        ref_meta = self._reference_spectrum
+        if ref_meta is not None:
+            label = f"Anritsu ref ({ref_meta.kind}, {ref_meta.average_count} avg)"
+        else:
+            label = "Anritsu page reference"
+        try:
+            reference = TransientReferenceSpectrum(
+                frequencies_hz=np.asarray(trace.frequencies_hz, dtype=np.float64),
+                powers_dbm=np.asarray(trace.powers_dbm, dtype=np.float64),
+                label=label,
+            )
+        except ValueError as exc:
+            dialog.banner.show_message(f"Could not apply Anritsu reference: {exc}", severity="error")
+            return
+        dialog.banner.clear_message()
+        dialog.set_reference_spectrum(reference, auto_enable_mode=True)
+
+    def _sync_transient_dialog_availability(self) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None:
+            return
+        connected = self._page_state != AnritsuPageState.DISCONNECTED
+        can_start = (
+            connected
+            and self._trace_supported
+            and not self._execution_controlled
+            and not self._averaging_active
+            and not self._correction_workspace_running()
+            and not self._live_transition_pending
+            and self._page_state in {AnritsuPageState.IDLE, AnritsuPageState.ERROR, AnritsuPageState.LIVE}
+        )
+        has_buffer = len(self._spectrogram_buffer._processing_rows) >= 2
+        dialog.set_hardware_available(
+            can_start,
+            single_sweep_available=self._single_sweep_configured,
+            has_live_buffer=has_buffer,
+        )
+        ref_meta = self._reference_spectrum
+        ref_label = (
+            f"{ref_meta.kind}, {ref_meta.average_count} avg, {ref_meta.points} pts"
+            if ref_meta is not None
+            else ("Active reference trace" if self._reference_trace is not None else "")
+        )
+        dialog.set_anritsu_reference_available(self._reference_trace is not None, label=ref_label)
+
+    def _transient_metadata_snapshot(self) -> dict[str, str]:
+        meta: dict[str, str] = {}
+        if self._device_idn:
+            meta["device_idn"] = self._device_idn
+        full = self._last_full_readback
+        if full is not None:
+            meta["rbw_hz"] = f"{full.rbw_hz:.12g}"
+            meta["detector"] = str(full.detector)
+            meta["sweep_time_s"] = f"{full.sweep_time_s:.12g}"
+            meta["reference_level_dbm"] = f"{full.reference_level_dbm:.6g}"
+        elif self._last_configuration is not None:
+            meta["reference_level_dbm"] = f"{self._last_configuration.reference_level_dbm:.6g}"
+        meta["acquisition_mode"] = self._transient_recording_mode
+        return meta
+
+    def _start_transient_recording(
+        self, target_frames: int, mode: str, skip_duplicates: bool
+    ) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None or self._transient_recording_active:
+            return
+        if (
+            self._execution_controlled
+            or self._averaging_active
+            or self._correction_workspace_running()
+            or self._live_transition_pending
+            or self._page_state not in {AnritsuPageState.IDLE, AnritsuPageState.ERROR, AnritsuPageState.LIVE}
+        ):
+            dialog.banner.show_message(
+                "Cannot start recording while another Anritsu workflow is active or the analyzer is disconnected.",
+                severity="warning",
+            )
+            return
+        if mode == "single_sweep" and not self._single_sweep_configured:
+            dialog.banner.show_message(
+                "Verified single-sweep recording requires a qualified single-sweep protocol. "
+                "Use Fast continuous (Live TRAC1) mode instead.",
+                severity="warning",
+            )
+            return
+        self._transient_recording_active = True
+        self._transient_recording_mode = "single_sweep" if mode == "single_sweep" else "continuous"
+        self._transient_recording_skip_duplicates = bool(skip_duplicates)
+        self._transient_recording_last_powers = None
+        self._transient_recording_skipped_duplicates = 0
+
+        was_live = self._timer.isActive()
+        self._transient_recording_resume_live = was_live
+        if was_live:
+            self._timer.stop()
+            self._set_live_indicator("paused")
+
+        source_label = "TRAC1_SINGLE" if self._transient_recording_mode == "single_sweep" else "TRAC1_CONT"
+        dialog.set_recording_active(
+            True,
+            target_frames=target_frames,
+            source_label=source_label,
+            metadata=self._transient_metadata_snapshot(),
+        )
+        self._start_continuous_station_log_if_enabled(
+            dialog,
+            source_label=source_label,
+            acquisition_mode=self._transient_recording_mode,
+        )
+        self._set_page_state(AnritsuPageState.RECORDING_SPECTROGRAM)
+        self.status.emit(f"Anritsu transient spectrogram recording started ({target_frames} frames, {mode})")
+
+        if self._transient_recording_mode == "continuous" and not was_live:
+            self._transient_recording_stream_owned = True
+            self._live_transition_pending = True
+            self._controller.call("start_live", True)
+        else:
+            self._transient_recording_stream_owned = False
+            self._request_next_transient_frame()
+
+    @staticmethod
+    def _normalize_session_reference_mode(mode: str | None) -> str:
+        raw = str(mode or "none").strip()
+        if raw in {"none", "difference_db", "subtract_power_signed"}:
+            return raw
+        if raw == "subtract_power":
+            return "subtract_power_signed"
+        return "none"
+
+    def _start_continuous_station_log_if_enabled(
+        self,
+        dialog: TransientSpectrogramDialog,
+        *,
+        source_label: str,
+        acquisition_mode: str,
+    ) -> None:
+        self._continuous_log_active = False
+        self._continuous_log_closing = False
+        self._active_continuous_log_path = None
+        self._last_continuous_log_result = None
+        self._continuous_log_committed_frames = 0
+        if not dialog.continuous_station_log.isChecked():
+            return
+        try:
+            from app.storage.spectrogram_session_store import build_spectrogram_session_path
+
+            log_path = build_spectrogram_session_path(
+                self._active_sample_directory(),
+                kind="continuous",
+                sample_target=getattr(self, "_manual_sample_target", None),
+            )
+            initial_snapshot = self._collect_station_parameter_snapshot()
+            settings_source = (
+                self._manual_settings_source_provider()
+                if self._manual_settings_source_provider is not None
+                else ""
+            )
+            reference: ReferenceSpectrum | TransientReferenceSpectrum | None = (
+                dialog.current_reference
+                if dialog.current_reference is not None
+                else self._reference_spectrum
+            )
+            reference_mode = (
+                self._normalize_session_reference_mode(
+                    str(dialog.reference_mode.currentData() or "none")
+                    if dialog.current_reference is not None
+                    else str(self.reference_operation.currentData() or "none")
+                )
+                if reference is not None
+                else "none"
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            dialog.set_continuous_log_status(
+                f"Continuous station log unavailable: {exc}",
+                severity="error",
+            )
+            self.status.emit(f"Continuous station log failed to start: {exc}")
+            return
+        self._continuous_log_active = True
+        self._active_continuous_log_path = log_path
+        dialog.set_continuous_log_status(f"Logging live to {log_path.name}…", path=log_path)
+        self._continuous_log_controller.open_session(
+            log_path,
+            initial_snapshot,
+            source_label=source_label,
+            acquisition_mode=acquisition_mode,
+            settings_source=settings_source,
+            reference=reference,
+            reference_mode=reference_mode,
+        )
+
+    @Slot(object)
+    def _on_continuous_log_opened(self, path: object) -> None:
+        log_path = path if isinstance(path, Path) else self._active_continuous_log_path
+        if log_path is not None:
+            self._active_continuous_log_path = log_path
+            if self._transient_spectrogram_dialog is not None:
+                self._transient_spectrogram_dialog.set_continuous_log_status(
+                    f"Continuous log active: {log_path.name}",
+                    path=log_path,
+                )
+
+    @Slot(int)
+    def _on_continuous_log_frame_committed(self, count: int) -> None:
+        self._continuous_log_committed_frames = int(count)
+        dialog = self._transient_spectrogram_dialog
+        path = self._active_continuous_log_path
+        if dialog is not None and path is not None and self._continuous_log_active:
+            dialog.set_continuous_log_status(
+                f"Logged {count} synced frames → {path.name}",
+                path=path,
+            )
+
+    @Slot(object)
+    def _on_continuous_log_closed(self, result: object) -> None:
+        self._continuous_log_active = False
+        self._continuous_log_closing = False
+        self._last_continuous_log_result = result
+        if result is None:
+            return
+        path = (
+            getattr(result, "hdf5_path", None)
+            or getattr(result, "path", None)
+            or self._active_continuous_log_path
+        )
+        frames = getattr(
+            result,
+            "committed_frame_count",
+            getattr(result, "frame_count", self._continuous_log_committed_frames),
+        )
+        status = getattr(result, "status", "completed")
+        if isinstance(path, Path):
+            self._active_continuous_log_path = path
+            summary = f"Continuous log saved ({status}, {frames} frames): {path.name}"
+            if self._transient_spectrogram_dialog is not None:
+                self._transient_spectrogram_dialog.set_continuous_log_status(
+                    summary,
+                    path=path,
+                    severity="success" if status != "faulted" else "warning",
+                )
+            self.status.emit(summary)
+
+    @Slot(str, str)
+    def _on_continuous_log_failed(self, operation: str, message: str) -> None:
+        if operation == "open":
+            self._continuous_log_active = False
+            self._continuous_log_closing = False
+        elif operation == "close":
+            self._continuous_log_closing = False
+        text = f"Continuous station log {operation} failed: {message}"
+        if self._transient_spectrogram_dialog is not None:
+            self._transient_spectrogram_dialog.set_continuous_log_status(text, severity="error")
+        self.status.emit(text)
+
+    def _request_next_transient_frame(self) -> None:
+        if (
+            not self._transient_recording_active
+            or self._execution_controlled
+            or self._fetch_pending
+            or self._live_transition_pending
+        ):
+            return
+        if self._transient_recording_mode == "continuous":
+            self._request_trace(fast=True)
+        else:
+            self._fetch_pending = True
+            self._fetch_started_monotonic = time.monotonic()
+            self._controller.call("unaveraged_sweep", "TRAC1")
+
+    def _handle_transient_recorded_frame(
+        self, operation: str, frame: SpectrumTrace, now: float
+    ) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None or not self._transient_recording_active:
+            return
+        expected = _LIVE_FRAME_OPERATIONS if self._transient_recording_mode == "continuous" else {"unaveraged_sweep"}
+        if operation not in expected:
+            QTimer.singleShot(0, self._request_next_transient_frame)
+            return
+        if (
+            self._transient_recording_mode == "continuous"
+            and self._transient_recording_skip_duplicates
+            and self._transient_recording_last_powers is not None
+            and frame.powers_dbm == self._transient_recording_last_powers
+        ):
+            self._transient_recording_skipped_duplicates += 1
+            dialog.note_skipped_duplicate(self._transient_recording_skipped_duplicates)
+            QTimer.singleShot(5, self._request_next_transient_frame)
+            return
+        self._transient_recording_last_powers = frame.powers_dbm
+        try:
+            done = dialog.append_recorded_frame(
+                frame,
+                skipped_duplicates=self._transient_recording_skipped_duplicates,
+                now=now,
+            )
+        except ValueError as exc:
+            dialog.banner.show_message(f"Recording stopped: {exc}", severity="error")
+            self._stop_transient_recording(completed=False, resume_live=False, error_text=f"Stopped: {exc}")
+            return
+        if self._continuous_log_active:
+            snapshot = self._collect_station_parameter_snapshot()
+            self._continuous_log_controller.append_frame(
+                frame,
+                dialog.last_recorded_elapsed_s,
+                snapshot,
+            )
+        if done:
+            self._stop_transient_recording(completed=True)
+        else:
+            QTimer.singleShot(0, self._request_next_transient_frame)
+
+    def _stop_transient_recording(
+        self,
+        *,
+        completed: bool = False,
+        resume_live: bool = True,
+        release_stream: bool = True,
+        error_text: str = "",
+    ) -> None:
+        if not self._transient_recording_active:
+            return
+        self._transient_recording_active = False
+        if self._continuous_log_active:
+            terminal_status: Literal["completed", "aborted", "faulted"] = (
+                "completed" if completed else ("faulted" if error_text else "aborted")
+            )
+            reason = error_text or ("completed" if completed else "stopped by operator")
+            final_snapshot = self._collect_station_parameter_snapshot()
+            self._continuous_log_active = False
+            self._continuous_log_closing = True
+            self._continuous_log_controller.close_session(
+                terminal_status,
+                final_snapshot=final_snapshot,
+                reason=reason,
+            )
+        if self._fetch_pending and self._pending_fetch_discard is None:
+            self._pending_fetch_discard = "stopped"
+        dialog = self._transient_spectrogram_dialog
+        if dialog is not None:
+            dialog.finish_recording(completed=completed, status_text=error_text)
+        stream_owned = self._transient_recording_stream_owned
+        should_resume = self._transient_recording_resume_live and resume_live and not self._execution_controlled
+        self._transient_recording_resume_live = False
+
+        if not release_stream:
+            self._transient_recording_stream_owned = False
+            return
+        if stream_owned and not self._execution_controlled:
+            self._live_transition_pending = True
+            self._set_page_state(AnritsuPageState.STOPPING)
+            self._controller.call("stop_live")
+            return
+        self._transient_recording_stream_owned = False
+        if should_resume:
+            self._timer.start(self.refresh.value())
+            self._set_live_indicator("on", self._live_frame_count)
+            self._set_page_state(AnritsuPageState.LIVE)
+        elif self._page_state not in {AnritsuPageState.DISCONNECTED, AnritsuPageState.ERROR}:
+            self._set_page_state(AnritsuPageState.IDLE)
+
+    def _import_live_buffer_to_transient_dialog(self) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None:
+            return
+        capture = self._spectrogram_buffer.capture_snapshot(
+            self._spectrogram_window_seconds,
+            processing=True,
+            source_label="LIVE_BUFFER",
+            metadata=self._transient_metadata_snapshot(),
+        )
+        if capture is None or capture.frame_count < 2:
+            dialog.banner.show_message(
+                "Need at least 2 frames in the Live spectrogram buffer to analyze.",
+                severity="warning",
+            )
+            return
+        dialog.load_capture(
+            capture,
+            status_text=f"Imported {capture.frame_count} frames from Live buffer. Analyzing variants…",
+        )
+
+    def _single_frame_quicksave_capture(self, trace: SpectrumTrace) -> SpectrogramCapture:
+        freqs = np.asarray(trace.frequencies_hz, dtype=np.float64)
+        powers = np.asarray(trace.powers_dbm, dtype=np.float64).reshape(1, -1)
+        acquired = trace.acquired_at_utc
+        if acquired.tzinfo is None or acquired.utcoffset() is None:
+            acquired = acquired.replace(tzinfo=UTC)
+        else:
+            acquired = acquired.astimezone(UTC)
+        return SpectrogramCapture(
+            frequencies_hz=freqs,
+            timestamps_s=np.asarray([0.0], dtype=np.float64),
+            powers_dbm=powers,
+            acquired_at_utc=(acquired,),
+            source_label=trace.trace_name or "TRAC1",
+            metadata=self._transient_metadata_snapshot(),
+        )
+
+    def _quicksave_summary(self) -> tuple[str, str]:
+        window_s = float(self._spectrogram_window_seconds)
+        window_label = self._format_spectrogram_window_label(window_s)
+        frame_count, buffered_span_s = self._spectrogram_buffer.window_stats(window_s)
+        if frame_count > 0:
+            label = f"QuickSave ({window_label} · {frame_count} fr)"
+            span_label = self._format_buffered_span_label(buffered_span_s)
+            span_detail = (
+                f"{frame_count} frame(s) spanning {span_label}"
+                if frame_count > 1
+                else "1 buffered frame"
+            )
+            tooltip = (
+                f"Snapshots the last {window_label} accumulated in the rolling Live spectrogram buffer "
+                f"(currently {span_detail}), plus the current trace, active reference, PNG preview, "
+                "and all connected station device parameters into the active sample folder.\n"
+                "Adjust the rolling window (30 s / 60 s / 90 s / 120 s / Custom up to 24 h) to change how much history QuickSave saves."
+            )
+        elif self._preview_input_trace is not None:
+            label = f"QuickSave ({window_label})"
+            tooltip = (
+                f"Snapshots the last {window_label} accumulated in the rolling Live spectrogram buffer "
+                "(Live buffer is empty — will save 1 trace snapshot), plus active reference, PNG preview, "
+                "and all connected station device parameters into the active sample folder.\n"
+                "Start Live to accumulate rolling spectrogram history (30 s / 60 s / 90 s / 120 s / Custom up to 24 h)."
+            )
+        else:
+            label = f"QuickSave ({window_label})"
+            tooltip = (
+                f"Snapshots the last {window_label} accumulated in the rolling Live spectrogram buffer "
+                "(30 s / 60 s / 90 s / 120 s / Custom up to 24 h), or 1 trace if Live hasn't buffered frames yet, "
+                "plus current trace, active reference, PNG preview, and all connected station device parameters.\n"
+                "Acquire a spectrum or start Live first."
+            )
+        return label, tooltip
+
+    def _sync_quicksave_button_summary(self) -> None:
+        label, tooltip = self._quicksave_summary()
+        if not self._quicksave_busy and self.spectrogram_quicksave_button.text() != label:
+            self.spectrogram_quicksave_button.setText(label)
+        if self.spectrogram_quicksave_button.toolTip() != tooltip:
+            self.spectrogram_quicksave_button.setToolTip(tooltip)
+        if self._spectrum_window is not None:
+            self._spectrum_window.set_quicksave_summary(label, tooltip)
+        if self._spectrogram_window is not None:
+            self._spectrogram_window.set_quicksave_summary(label, tooltip)
+
+    def _sync_quicksave_busy_ui(self) -> None:
+        busy = self._quicksave_busy
+        label, tooltip = self._quicksave_summary()
+        self.spectrogram_quicksave_button.setEnabled(not busy)
+        self.spectrogram_quicksave_button.setText("QuickSaving…" if busy else label)
+        self.spectrogram_quicksave_button.setToolTip(tooltip)
+        if self._spectrum_window is not None:
+            self._spectrum_window.set_quicksave_summary(label, tooltip)
+            self._spectrum_window.set_quicksave_busy(busy)
+        if self._spectrogram_window is not None:
+            self._spectrogram_window.set_quicksave_summary(label, tooltip)
+            self._spectrogram_window.set_quicksave_busy(busy)
+        if self._transient_spectrogram_dialog is not None:
+            self._transient_spectrogram_dialog.set_quicksave_busy(busy)
+
+    def _set_quicksave_feedback_for_window(
+        self,
+        source_window: str,
+        message: str,
+        *,
+        severity: str = "success",
+        saved_path: Path | None = None,
+    ) -> None:
+        is_error = severity in {"error", "warning"}
+        notify = severity in {"success", "warning", "error"}
+        tooltip = str(saved_path) if saved_path is not None else message
+        if source_window == "spectrum_floating" and self._spectrum_window is not None:
+            self._spectrum_window.set_quicksave_status(
+                message,
+                error=is_error,
+                severity=severity,
+                tooltip=tooltip,
+                notify=notify,
+            )
+        elif source_window == "spectrogram_floating" and self._spectrogram_window is not None:
+            self._spectrogram_window.set_quicksave_status(
+                message,
+                error=is_error,
+                severity=severity,
+                tooltip=tooltip,
+                notify=notify,
+            )
+        elif source_window == "transient_dialog" and self._transient_spectrogram_dialog is not None:
+            self._transient_spectrogram_dialog.set_quicksave_feedback(
+                message,
+                severity=severity,
+                saved_path=saved_path,
+            )
+        else:
+            target_name = "errorText" if is_error else "muted"
+            if self.spectrogram_quicksave_status.objectName() != target_name:
+                self.spectrogram_quicksave_status.setObjectName(target_name)
+                style = self.spectrogram_quicksave_status.style()
+                if style is not None:
+                    style.unpolish(self.spectrogram_quicksave_status)
+                    style.polish(self.spectrogram_quicksave_status)
+            self.spectrogram_quicksave_status.setText(message)
+            self.spectrogram_quicksave_status.setToolTip(tooltip)
+            self.spectrogram_quicksave_status.setVisible(bool(message))
+            if notify and message:
+                self.banner.show_message(
+                    message,
+                    severity=severity,
+                    timeout_ms=7000 if severity == "success" else 10_000,
+                )
+        self.status.emit(message)
+
+    def _quicksave_from_transient_dialog(self) -> None:
+        dialog = self._transient_spectrogram_dialog
+        if dialog is None:
+            return
+        self._trigger_quicksave(
+            source_window="transient_dialog",
+            capture_override=dialog.current_capture,
+            reference_override=dialog.current_reference,
+            reference_mode_override=str(dialog.reference_mode.currentData() or "none"),
+            swap_axes_override=dialog.swap_axes.isChecked(),
+        )
+
+    def _trigger_quicksave(
+        self,
+        *,
+        source_window: str = "spectrogram_floating",
+        capture_override: SpectrogramCapture | None = None,
+        reference_override: ReferenceSpectrum | TransientReferenceSpectrum | None = None,
+        reference_mode_override: str | None = None,
+        swap_axes_override: bool | None = None,
+    ) -> None:
+        if self._quicksave_busy:
+            return
+        capture = capture_override
+        if capture is None:
+            capture = self._spectrogram_buffer.capture_snapshot(
+                self._spectrogram_window_seconds,
+                processing=True,
+                source_label="LIVE_BUFFER",
+                metadata=self._transient_metadata_snapshot(),
+            )
+        if capture is None and self._preview_input_trace is not None:
+            try:
+                capture = self._single_frame_quicksave_capture(self._preview_input_trace)
+            except ValueError as exc:
+                self._set_quicksave_feedback_for_window(
+                    source_window,
+                    f"Cannot QuickSave current trace: {exc}",
+                    severity="error",
+                )
+                return
+        if capture is None:
+            self._set_quicksave_feedback_for_window(
+                source_window,
+                "Nothing to QuickSave yet — acquire a spectrum or start Live first.",
+                severity="warning",
+            )
+            return
+        try:
+            from app.storage.spectrogram_session_store import QuickSaveRequest
+
+            station = self._collect_station_parameter_snapshot()
+            reference: ReferenceSpectrum | TransientReferenceSpectrum | None = reference_override
+            if reference is None:
+                if self._reference_spectrum is not None:
+                    reference = self._reference_spectrum
+                elif self._reference_trace is not None:
+                    reference = TransientReferenceSpectrum(
+                        frequencies_hz=np.asarray(self._reference_trace.frequencies_hz, dtype=np.float64),
+                        powers_dbm=np.asarray(self._reference_trace.powers_dbm, dtype=np.float64),
+                        label="Anritsu active reference",
+                    )
+            reference_mode = (
+                self._normalize_session_reference_mode(
+                    reference_mode_override
+                    if reference_mode_override is not None
+                    else str(self.reference_operation.currentData() or "none")
+                )
+                if reference is not None
+                else "none"
+            )
+            saved_display = (
+                SavedSpectrumView(self._display_state.traces, self._display_state.primary_key)
+                if self._display_state.traces
+                else None
+            )
+            settings_source = (
+                self._manual_settings_source_provider()
+                if self._manual_settings_source_provider is not None
+                else ""
+            )
+            request = QuickSaveRequest(
+                capture=capture,
+                station=station,
+                directory=self._active_sample_directory(),
+                source_window=source_window,
+                current_trace=self._preview_input_trace,
+                reference=reference,
+                reference_mode=reference_mode,
+                saved_display=saved_display,
+                window_seconds=float(self._spectrogram_window_seconds),
+                spectrogram_source=str(self.spectrogram_source.currentData() or "raw"),
+                swap_axes=(
+                    bool(swap_axes_override)
+                    if swap_axes_override is not None
+                    else bool(self._spectrogram_swap_axes)
+                ),
+                settings_source=settings_source,
+                write_png=True,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            self._set_quicksave_feedback_for_window(
+                source_window,
+                f"QuickSave preparation failed: {exc}",
+                severity="error",
+            )
+            return
+
+        self._quicksave_busy = True
+        self._sync_quicksave_busy_ui()
+        self._set_quicksave_feedback_for_window(
+            source_window,
+            f"QuickSaving {capture.frame_count} frame(s) + {len(station.devices)} device(s)…",
+            severity="info",
+        )
+        task = _QuickSaveTask(source_window, request)
+        self._active_quicksave_tasks.add(task)
+        task.signals.finished.connect(self._on_quicksave_finished)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object, str, object, object)
+    def _on_quicksave_finished(
+        self,
+        task: object,
+        source_window: str,
+        result: object,
+        error: object,
+    ) -> None:
+        if isinstance(task, _QuickSaveTask):
+            self._active_quicksave_tasks.discard(task)
+        self._quicksave_busy = bool(self._active_quicksave_tasks)
+        self._sync_quicksave_busy_ui()
+        if error:
+            self._set_quicksave_feedback_for_window(
+                source_window,
+                f"QuickSave failed: {error}",
+                severity="error",
+            )
+            return
+        self._last_quicksave_result = result
+        hdf5_path = getattr(result, "hdf5_path", None)
+        frame_count = getattr(result, "frame_count", 0)
+        device_count = getattr(result, "device_count", 0)
+        param_count = getattr(result, "parameter_count", 0)
+        name = hdf5_path.name if isinstance(hdf5_path, Path) else str(hdf5_path or "quicksave.h5")
+        request = getattr(task, "_request", None)
+        capture = getattr(request, "capture", None)
+        duration_s = float(getattr(capture, "duration_s", 0.0) or 0.0)
+        window_seconds = getattr(request, "window_seconds", None)
+        if frame_count <= 1:
+            span_summary = "1 trace"
+        elif duration_s > 0.0 and isinstance(window_seconds, (int, float)) and window_seconds > 0:
+            span_summary = (
+                f"{frame_count} fr · {self._format_buffered_span_label(duration_s)} "
+                f"of {self._format_spectrogram_window_label(float(window_seconds))} window"
+            )
+        elif duration_s > 0.0:
+            span_summary = f"{frame_count} fr · {self._format_buffered_span_label(duration_s)}"
+        else:
+            span_summary = f"{frame_count} fr"
+        self._set_quicksave_feedback_for_window(
+            source_window,
+            f"QuickSaved {name} ({span_summary} · {device_count} devices · {param_count} params)",
+            severity="success",
+            saved_path=hdf5_path if isinstance(hdf5_path, Path) else None,
+        )
 
     def _open_spectrum_window(self) -> None:
         """Mirror completed traces with controls for the same page-owned Live session."""
@@ -7517,14 +9875,27 @@ class AnritsuPage(QWidget):
             floating.stripes.settings.clicked.connect(self._open_stripe_setup)
             floating.peak_table.clicked.connect(self._open_peak_table)
             floating.show_absolute.toggled.connect(self.show_absolute.setChecked)
+            floating.spectrogram_toggled.connect(self._floating_spectrum_spectrogram_toggled)
+            floating.spectrogram_source_changed.connect(self._floating_spectrogram_source_changed)
+            floating.spectrogram_window_changed.connect(self._floating_spectrogram_window_changed)
+            floating.spectrogram_custom_window_requested.connect(self._apply_custom_spectrogram_window)
+            floating.spectrogram_swap_axes_changed.connect(self._set_spectrogram_swap_axes)
+            floating.quicksave_requested.connect(
+                lambda: self._trigger_quicksave(source_window="spectrum_floating")
+            )
+            floating.record_spectrogram_requested.connect(self._open_transient_spectrogram_dialog)
             floating.spectrum.status_changed.connect(self.status.emit)
             floating.spectrum.display_resumed.connect(self._refresh_spectrum_display)
             floating.spectrum.display_resumed.connect(self._sync_peak_markers)
+            floating.set_quicksave_busy(self._quicksave_busy)
             self._spectrum_window = floating
         floating = self._spectrum_window
+        self._sync_spectrogram_controls()
         self._present_floating_window(floating)
         self._apply_page_state()
         self._refresh_spectrum_display()
+        if floating.show_spectrogram.isChecked():
+            self._refresh_spectrogram_display()
         if self._preview_input_trace is not None:
             self._update_signal_analysis(self._preview_input_trace)
 
@@ -7536,7 +9907,7 @@ class AnritsuPage(QWidget):
             floating.deleteLater()
 
     def _spectrogram_matrix(
-        self, *, source: str, window_s: int,
+        self, *, source: str, window_s: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None:
         if source not in {"current", "raw"}:
             raise ValueError("Choose the current correction or the raw input for the spectrogram.")
@@ -7558,52 +9929,49 @@ class AnritsuPage(QWidget):
                 raise ValueError(f"Reference level differs ({current:g} dBm current, {level:g} dBm reference).")
             self._validate_reference_acquisition_compatibility(self._reference_spectrum)
 
-    def _raw_spectrogram_matrix(self, window_s):
+    def _raw_spectrogram_matrix(self, window_s: float):
         # Matrix assembly and contrast estimation belong to the CPU worker
         # even when no filters are selected. Share immutable display rows.
         return self._filtered_spectrogram_matrix("raw", window_s, raw_unprocessed=True)
 
     def _refresh_spectrogram_display(self) -> None:
+        self._sync_quicksave_button_summary()
         if not self._spectrogram_preview_active():
             return
         source = str(self.spectrogram_source.currentData() or "raw")
-        window_s = int(self.spectrogram_window_span.currentData() or 30)
+        window_s = float(self._spectrogram_window_seconds)
+        window_label = self._format_spectrogram_window_label(window_s)
+        targets = self._active_spectrogram_targets()
         try:
             data = self._spectrogram_matrix(source=source, window_s=window_s)
         except ValueError as exc:
-            self.spectrogram_plot.clear()
             message = str(exc)
-            self.spectrogram_status.setText(message)
-            if self._spectrogram_window is not None:
-                self._spectrogram_window.spectrogram.clear()
-                self._spectrogram_window.status.setText(message)
+            for plot, status_label in targets:
+                plot.clear()
+                status_label.setText(message)
             return
         if data is None:
-            message = ("Filtering completed spectrogram frames…" if self._selected_cleanup_modes()
-                       and self._spectrogram_buffer.row_count else "Start Live to accumulate a rolling spectrogram.")
-            self.spectrogram_plot.clear()
-            self.spectrogram_status.setText(message)
-            if self._spectrogram_window is not None:
-                self._spectrogram_window.spectrogram.clear()
-                self._spectrogram_window.status.setText(message)
+            message = (
+                "Filtering completed spectrogram frames…"
+                if self._selected_cleanup_modes() and self._spectrogram_buffer.row_count
+                else "Start Live to accumulate a rolling spectrogram."
+            )
+            for plot, status_label in targets:
+                plot.clear()
+                status_label.setText(message)
             return
         frequencies, elapsed, matrix, unit, label = data
         outcome = self._spectrogram_filter_outcome
         levels = outcome.color_levels if outcome is not None and matrix is outcome.matrix else None
-        self.spectrogram_plot.set_data(
-            frequencies, elapsed, matrix, unit=unit, color_levels=levels
-        )
         captures = "blocks" if self._instrument_average_preview else "frames"
         message = (
             f"{label} · completed {captures}: {matrix.shape[0]} · "
-            f"{matrix.shape[1]} frequency point(s) · rolling {window_s} s"
+            f"{matrix.shape[1]} frequency point(s) · rolling {window_label}"
         )
-        self.spectrogram_status.setText(message)
-        if self._spectrogram_window is not None:
-            self._spectrogram_window.spectrogram.set_data(
-                frequencies, elapsed, matrix, unit=unit, color_levels=levels
-            )
-            self._spectrogram_window.status.setText(message)
+        for plot, status_label in targets:
+            plot.set_swap_axes(self._spectrogram_swap_axes)
+            plot.set_data(frequencies, elapsed, matrix, unit=unit, color_levels=levels)
+            status_label.setText(message)
 
     def _background_display_changed(self, context, result, description):
         # Recording and ordinary Live publish into the same preview pipeline.
@@ -8375,7 +10743,14 @@ class AnritsuPage(QWidget):
             self.banner.show_message(f"Quantitative acquisition failed: {error}", severity="error")
             return
         if (
-            operation in {"fetch_current_trace", "fetch_current_trace_fast", "acquire_fresh_trace", "single_sweep"}
+            operation in {
+                "fetch_current_trace",
+                "fetch_current_trace_fast",
+                "poll_synchronized_live",
+                "acquire_fresh_trace",
+                "single_sweep",
+                "unaveraged_sweep",
+            }
             and "-999.0 unmeasured/error sentinel" in error
         ):
             # A Continuous measurement can briefly expose Anritsu's
@@ -8394,6 +10769,13 @@ class AnritsuPage(QWidget):
                 return
             if operation == "fetch_current_trace_fast" and self._averaging_destination == "reference":
                 QTimer.singleShot(self.refresh.value(), self._request_next_average_frame)
+                return
+            if operation in _LIVE_FRAME_OPERATIONS | {"unaveraged_sweep"} and self._transient_recording_active:
+                if self._transient_spectrogram_dialog is not None:
+                    self._transient_spectrogram_dialog.note_waiting_for_sweep(
+                        "waiting for valid trace (-999 sentinel)…"
+                    )
+                QTimer.singleShot(self.refresh.value(), self._request_next_transient_frame)
                 return
             deadline = self._manual_trace_deadline_monotonic
             if deadline is not None and time.monotonic() < deadline:
@@ -8450,20 +10832,33 @@ class AnritsuPage(QWidget):
             )
             self.status.emit(f"Anritsu {operation} failed: {error}")
             return
-        if trace_operation or (operation == "start_live" and self._reference_stream_owned):
-            release_live = self._timer.isActive() or self._resume_live_after_averaging
+        if trace_operation or (operation == "start_live" and (self._reference_stream_owned or self._transient_recording_stream_owned)):
+            release_live = self._timer.isActive() or self._resume_live_after_averaging or self._transient_recording_stream_owned or self._transient_recording_resume_live
             self._fetch_pending = False
             self._manual_trace_deadline_monotonic = None
             if self._averaging_active:
                 self._finish_temporal_averaging(resume_live=False)
                 self.info.setText(f"Averaging stopped: {error}")
+            if self._transient_recording_active:
+                self._stop_transient_recording(
+                    completed=False,
+                    resume_live=False,
+                    release_stream=False,
+                    error_text=f"Recording stopped: {error}",
+                )
+            self._transient_recording_stream_owned = False
+            self._transient_recording_resume_live = False
             self._resume_live_after_averaging = False
             if release_live and not self._execution_controlled:
                 self._controller.call("stop_live")
         if operation in {"abort", "abort_acquisition", "disconnect", "emergency_off", "stop_live"}:
             self._reference_stream_owned = False
+            self._transient_recording_stream_owned = False
+            self._transient_recording_resume_live = False
             if self._averaging_active:
                 self._finish_temporal_averaging(resume_live=False)
+            if self._transient_recording_active:
+                self._stop_transient_recording(completed=False, resume_live=False, release_stream=False)
         if trace_operation or operation in {
             "read_configuration", "configure", "start_live", "stop_live", "abort", "abort_acquisition",
             "emergency_off", "disconnect",
@@ -8493,6 +10888,7 @@ class AnritsuPage(QWidget):
         windows: list[QWidget | None] = [
             self._spectrum_window,
             self._spectrogram_window,
+            self._transient_spectrogram_dialog,
             self._peak_table_dialog,
             self._peak_tracking_window,
             *tuple(self._additional_peak_trackers),
@@ -8517,13 +10913,27 @@ class AnritsuPage(QWidget):
                 pass
 
     def shutdown_analysis(self) -> bool:
-        """Keep ownership until both analysis threads have actually stopped."""
+        """Keep ownership until all analysis and logging threads have actually stopped."""
         self._timer.stop()
         self._averaging_deadline_timer.stop()
         self._background_config_timer.stop()
+        if self._transient_recording_active:
+            self._stop_transient_recording(
+                completed=False,
+                resume_live=False,
+                release_stream=False,
+            )
+        quicksave_drained = (
+            QThreadPool.globalInstance().waitForDone(4000)
+            if self._active_quicksave_tasks
+            else True
+        )
         stopped = (
+            quicksave_drained,
             self._analysis_controller.close(),
             self._spectrogram_analysis_controller.close(),
+            self._continuous_log_controller.shutdown(),
+            self._transient_spectrogram_dialog.shutdown() if self._transient_spectrogram_dialog is not None else True,
         )
         all_stopped = all(stopped)
         if all_stopped:
@@ -8534,6 +10944,10 @@ class AnritsuPage(QWidget):
         """Two-phase teardown: verify all workers & I/O are idle before closing UI."""
         if self._reference_io_busy:
             self.status.emit("Waiting for reference HDF5 I/O to finish. Retry close when saving ends.")
+            event.ignore()
+            return
+        if self._quicksave_busy:
+            self.status.emit("Waiting for QuickSave I/O to finish. Retry close when saving ends.")
             event.ignore()
             return
         if not self.prepare_manual_archive_shutdown():

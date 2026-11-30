@@ -131,6 +131,18 @@ class RigolNodeEditorDialog(FluentRecipeDialog):
             amplitude_text, offset_text = "2 mV", "0 V"
         self.vpp = _line(amplitude_text)
         self.offset = _line(offset_text)
+        self._active_waveform = snapshot.waveform
+        if snapshot.waveform.upper() == "DC":
+            self._dc_offset_text = snapshot.high_level
+            self._ac_levels: tuple[str, str, str, str] = ("2 mV", "0 V", "1 mV", "-1 mV")
+        else:
+            self._dc_offset_text = offset_text
+            self._ac_levels = (
+                amplitude_text,
+                offset_text,
+                snapshot.high_level,
+                snapshot.low_level,
+            )
         self.output_load = _line(snapshot.output_load)
         self.phase = _line(snapshot.phase_deg)
         self.duty = _line(snapshot.square_duty_percent)
@@ -590,7 +602,37 @@ class RigolNodeEditorDialog(FluentRecipeDialog):
         self._waveform_changed(self.waveform.currentText())
 
     def _waveform_changed(self, waveform: str) -> None:
-        is_dc = waveform == "DC"
+        previous = self._active_waveform
+        was_dc = previous.upper() == "DC"
+        is_dc = waveform.upper() == "DC"
+        if previous != waveform:
+            if not was_dc and is_dc:
+                if self.level_mode.currentText() == "High Level / Low Level":
+                    self._sync_vpp_offset_from_levels()
+                else:
+                    self._sync_levels_from_vpp_offset()
+                self._ac_levels = (
+                    self.vpp.text(),
+                    self.offset.text(),
+                    self.high_level.text(),
+                    self.low_level.text(),
+                )
+                with QSignalBlocker(self.offset):
+                    self.offset.setText(self._dc_offset_text)
+            elif was_dc and not is_dc:
+                self._dc_offset_text = self.offset.text()
+                vpp_text, offset_text, high_text, low_text = self._ac_levels
+                with (
+                    QSignalBlocker(self.vpp),
+                    QSignalBlocker(self.offset),
+                    QSignalBlocker(self.high_level),
+                    QSignalBlocker(self.low_level),
+                ):
+                    self.vpp.setText(vpp_text)
+                    self.offset.setText(offset_text)
+                    self.high_level.setText(high_text)
+                    self.low_level.setText(low_text)
+            self._active_waveform = waveform
         has_time = waveform not in {"DC", "NOIS"}
         high_low_mode = self.level_mode.currentText() == "High Level / Low Level"
         visibility = {
@@ -614,8 +656,6 @@ class RigolNodeEditorDialog(FluentRecipeDialog):
         high_label = self.carrier_form.labelForField(self.high_level)
         if high_label is not None:
             high_label.setText("DC level" if is_dc else "HighL")
-        if is_dc:
-            self._sync_dc_level()
         for selector in self.parameter_selectors.values():
             selector.setEnabled(not self._carrier_only)
         self.actions_form.setRowVisible(
@@ -761,6 +801,15 @@ class RigolNodeEditorDialog(FluentRecipeDialog):
             self._sync_vpp_offset_from_levels()
         elif amplitude_offset:
             self._sync_levels_from_vpp_offset()
+        if self.waveform.currentText().upper() == "DC":
+            self._dc_offset_text = self.offset.text()
+        elif endpoints or amplitude_offset:
+            self._ac_levels = (
+                self.vpp.text(),
+                self.offset.text(),
+                self.high_level.text(),
+                self.low_level.text(),
+            )
         self._sync_period_from_frequency()
         self._working_segments.clear()
         for selector in self.parameter_selectors.values():

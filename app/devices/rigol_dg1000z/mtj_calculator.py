@@ -11,6 +11,7 @@ safety limits.
 from __future__ import annotations
 
 import csv
+import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,8 +21,11 @@ import numpy as np
 
 from app.domain.errors import SafetyViolation
 from app.domain.quantities import (
+    DIMENSION_CURRENT,
     DIMENSION_RESISTANCE,
+    DIMENSION_VOLTAGE,
     QuantityError,
+    format_quantity_auto,
     parse_quantity,
 )
 from app.safety.rigol_current import (
@@ -49,11 +53,13 @@ class CalculatorRangeError(ValueError):
         axis_name: str,
         min_value_si: float,
         max_value_si: float,
+        requested_si: float | None = None,
     ) -> None:
         super().__init__(message)
         self.axis_name = axis_name
         self.min_value_si = min_value_si
         self.max_value_si = max_value_si
+        self.requested_si = requested_si
 
 
 class AmbiguousBranchError(ValueError):
@@ -176,6 +182,25 @@ class ConstantResistanceModel:
 
 
 @dataclass(frozen=True, slots=True)
+class ActiveMtjLoadModel:
+    """Read-only MTJ load model shared between Load Calculator and RigolPage."""
+
+    model: ReferenceCurvePass | ConstantResistanceModel
+    source_kind: str  # "measured_sweep" | "measured_csv" | "fixed_r"
+    label: str
+    channel: int = 1
+    mtj_min_v: float | None = None
+    mtj_max_v: float | None = None
+    nominal_resistance_ohm: float | None = None
+    min_resistance_ohm: float | None = None
+    max_resistance_ohm: float | None = None
+
+    @property
+    def is_measured_curve(self) -> bool:
+        return isinstance(self.model, ReferenceCurvePass)
+
+
+@dataclass(frozen=True, slots=True)
 class RigolLoadSpec:
     """Validated Rigol LOAD convention mapped to its open-circuit multiplier."""
 
@@ -205,6 +230,8 @@ class RigolOperatingPoint:
     reflection_gamma: float | None
     exceeds_hardware_oc_limit: bool
     warnings: tuple[str, ...] = ()
+    extrapolated: bool = False
+    extrapolation_resistance_ohm: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +309,7 @@ class WaveformSolveResult:
     exceeds_hardware_oc_limit: bool
     warnings: tuple[str, ...] = ()
     advisory_safety_message: str | None = None
+    extrapolated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +539,8 @@ def _build_operating_point(
     load: RigolLoadSpec,
     differential_resistance_ohm: float | None,
     warnings: Sequence[str] = (),
+    extrapolated: bool = False,
+    extrapolation_resistance_ohm: float | None = None,
 ) -> RigolOperatingPoint:
     open_circuit_v = mtj_voltage_v + RIGOL_SOURCE_RESISTANCE_OHM * mtj_current_a
     rigol_setpoint_v = rigol_display_voltage_from_open_circuit(open_circuit_v, load.wire_value)
@@ -549,6 +579,8 @@ def _build_operating_point(
         reflection_gamma=reflection,
         exceeds_hardware_oc_limit=exceeds_hw,
         warnings=tuple(warn_list),
+        extrapolated=extrapolated,
+        extrapolation_resistance_ohm=extrapolation_resistance_ohm,
     )
 
 
@@ -630,16 +662,115 @@ def _pass_axis_values(
     return set_values, oc_values, voltages, currents
 
 
+def _boundary_resistance_ohm(
+    curve_pass: ReferenceCurvePass,
+    idx_edge: int,
+    voltages: Sequence[float],
+    currents: Sequence[float],
+) -> float:
+    """Select a passive, positive boundary resistance R_edge for linear continuation."""
+    i_edge = currents[idx_edge]
+    v_edge = voltages[idx_edge]
+    if abs(i_edge) > 1e-9:
+        r_chord = v_edge / i_edge
+        if math.isfinite(r_chord) and r_chord > 0.0:
+            return r_chord
+    if curve_pass.resistance_stats is not None:
+        r_mean = curve_pass.resistance_stats.mean_ohm
+        if math.isfinite(r_mean) and r_mean > 0.0:
+            return r_mean
+    # Nearest valid positive V/I point on the pass.
+    best_r: float | None = None
+    best_dist: int | None = None
+    for idx, (v_val, i_val) in enumerate(zip(voltages, currents, strict=True)):
+        if abs(i_val) <= 1e-9:
+            continue
+        r_cand = v_val / i_val
+        if not (math.isfinite(r_cand) and r_cand > 0.0):
+            continue
+        dist = abs(idx - idx_edge)
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_r = r_cand
+    if best_r is None:
+        raise ValueError("Cannot extrapolate: reference curve has no positive resistive point.")
+    return best_r
+
+
+def _extrapolate_curve_pass_point(
+    curve_pass: ReferenceCurvePass,
+    *,
+    input_key: str,
+    target_si: float,
+    load: RigolLoadSpec,
+    axis_vals: Sequence[float],
+    oc_values: Sequence[float],
+    voltages: Sequence[float],
+    currents: Sequence[float],
+    low_bound: float,
+    high_bound: float,
+) -> RigolOperatingPoint:
+    """Continuously extend a measured pass past its endpoint using passive boundary R_edge."""
+    if target_si < low_bound:
+        idx_edge = min(range(len(axis_vals)), key=lambda i: axis_vals[i])
+    else:
+        idx_edge = max(range(len(axis_vals)), key=lambda i: axis_vals[i])
+    r_edge = _boundary_resistance_ohm(curve_pass, idx_edge, voltages, currents)
+    v_edge = voltages[idx_edge]
+    i_edge = currents[idx_edge]
+    oc_edge = oc_values[idx_edge]
+
+    if input_key == "setting":
+        target_oc = target_si * load.open_circuit_scale
+        delta_i = (target_oc - oc_edge) / (r_edge + RIGOL_SOURCE_RESISTANCE_OHM)
+        i_ext = i_edge + delta_i
+        v_ext = v_edge + r_edge * delta_i
+    elif input_key == "voltage":
+        v_ext = target_si
+        delta_i = (v_ext - v_edge) / r_edge
+        i_ext = i_edge + delta_i
+    elif input_key == "current":
+        i_ext = target_si
+        delta_i = i_ext - i_edge
+        v_ext = v_edge + r_edge * delta_i
+    else:
+        raise ValueError(f"Unknown input_key {input_key!r}; expected setting, voltage, or current.")
+
+    dim = DIMENSION_CURRENT if input_key == "current" else DIMENSION_VOLTAGE
+    axis_label = {
+        "setting": "Rigol V_set",
+        "voltage": "MTJ voltage",
+        "current": "MTJ current",
+    }.get(input_key, input_key)
+    req_txt = format_quantity_auto(target_si, dim, precision=4)
+    lo_txt = format_quantity_auto(low_bound, dim, precision=4)
+    hi_txt = format_quantity_auto(high_bound, dim, precision=4)
+    warning = (
+        f"Extrapolated: {axis_label} ({req_txt}) is outside measured range [{lo_txt} … {hi_txt}]; "
+        f"using linear boundary R = {r_edge:.1f} Ω (not measured data)."
+    )
+    return _build_operating_point(
+        mtj_voltage_v=v_ext,
+        mtj_current_a=i_ext,
+        load=load,
+        differential_resistance_ohm=r_edge,
+        warnings=(warning,),
+        extrapolated=True,
+        extrapolation_resistance_ohm=r_edge,
+    )
+
+
 def _solve_curve_pass_point(
     curve_pass: ReferenceCurvePass,
     *,
     input_key: str,
     target_si: float,
     load: RigolLoadSpec,
+    allow_extrapolation: bool = False,
 ) -> tuple[RigolOperatingPoint, tuple[float, float]]:
     if len(curve_pass.points) < 2:
         raise ValueError("Reference curve pass requires at least 2 valid points.")
-    set_values, _oc_values, voltages, currents = _pass_axis_values(curve_pass, load)
+    set_values, oc_values, voltages, currents = _pass_axis_values(curve_pass, load)
     axis_map = {
         "setting": set_values,
         "voltage": voltages,
@@ -653,12 +784,38 @@ def _solve_curve_pass_point(
     span = high_bound - low_bound
     tol = max(abs(low_bound), abs(high_bound), span, 1.0) * 1e-12
     if target_si < low_bound - tol or target_si > high_bound + tol:
+        if allow_extrapolation:
+            return (
+                _extrapolate_curve_pass_point(
+                    curve_pass,
+                    input_key=input_key,
+                    target_si=target_si,
+                    load=load,
+                    axis_vals=axis_vals,
+                    oc_values=oc_values,
+                    voltages=voltages,
+                    currents=currents,
+                    low_bound=low_bound,
+                    high_bound=high_bound,
+                ),
+                (low_bound, high_bound),
+            )
+        dim = DIMENSION_CURRENT if input_key == "current" else DIMENSION_VOLTAGE
+        axis_label = {
+            "setting": "Rigol V_set",
+            "voltage": "MTJ voltage",
+            "current": "MTJ current",
+        }.get(input_key, input_key)
+        req_txt = format_quantity_auto(target_si, dim, precision=4)
+        lo_txt = format_quantity_auto(low_bound, dim, precision=4)
+        hi_txt = format_quantity_auto(high_bound, dim, precision=4)
         raise CalculatorRangeError(
-            f"Requested {input_key} ({target_si:.6g} SI) is outside the measured curve range "
-            f"[{low_bound:.6g}, {high_bound:.6g}] SI. Extrapolation is disabled.",
+            f"Requested {axis_label} ({req_txt}) is outside the measured curve range "
+            f"[{lo_txt} … {hi_txt}]. Extrapolation is disabled.",
             axis_name=input_key,
             min_value_si=low_bound,
             max_value_si=high_bound,
+            requested_si=target_si,
         )
     clamped_target = min(max(target_si, low_bound), high_bound)
     monotonic = _is_monotonic(axis_vals)
@@ -703,11 +860,14 @@ def _solve_curve_pass_point(
         candidates.append(candidate)
 
     if not candidates:
+        dim = DIMENSION_CURRENT if input_key == "current" else DIMENSION_VOLTAGE
+        req_txt = format_quantity_auto(target_si, dim, precision=4)
         raise CalculatorRangeError(
-            f"No segment on the measured curve brackets {input_key}={target_si:.6g} SI.",
+            f"No segment on the measured curve brackets {input_key}={req_txt}.",
             axis_name=input_key,
             min_value_si=low_bound,
             max_value_si=high_bound,
+            requested_si=target_si,
         )
     if len(candidates) > 1:
         raise AmbiguousBranchError(
@@ -726,6 +886,7 @@ def solve_dc_point(
     output_load: str | float,
     settings: StationSettings | None = None,
     channel: int = 1,
+    allow_extrapolation: bool = False,
 ) -> DcSolveResult:
     """Solve one DC operating point bidirectionally for a measured pass or fixed resistor."""
     if not math.isfinite(target_si):
@@ -757,7 +918,11 @@ def solve_dc_point(
             )
     elif isinstance(model, ReferenceCurvePass):
         point, valid_range = _solve_curve_pass_point(
-            model, input_key=input_key, target_si=target_si, load=load
+            model,
+            input_key=input_key,
+            target_si=target_si,
+            load=load,
+            allow_extrapolation=allow_extrapolation,
         )
     else:
         raise TypeError(f"Unsupported load model {type(model).__name__}.")
@@ -958,18 +1123,27 @@ def solve_waveform(
     settings: StationSettings | None = None,
     channel: int = 1,
     samples: int = 1024,
+    allow_extrapolation: bool = False,
 ) -> WaveformSolveResult:
     """Evaluate a periodic Rigol waveform quasi-statically on the MTJ load model."""
     load = parse_rigol_load(request.output_load)
     waveform = request.waveform.strip().upper()
     cycle_set_v, weights, shape_warnings = _sample_waveform_quadrature(request, samples)
 
-    # Validate exact Low and High endpoints first (enforces curve range & monotonicity).
+    # Validate exact Low and High endpoints first (enforces curve range & monotonicity unless extrapolating).
     low_dc = solve_dc_point(
-        model, input_key="setting", target_si=request.low_v, output_load=load.wire_value
+        model,
+        input_key="setting",
+        target_si=request.low_v,
+        output_load=load.wire_value,
+        allow_extrapolation=allow_extrapolation,
     )
     high_dc = solve_dc_point(
-        model, input_key="setting", target_si=request.high_v, output_load=load.wire_value
+        model,
+        input_key="setting",
+        target_si=request.high_v,
+        output_load=load.wire_value,
+        allow_extrapolation=allow_extrapolation,
     )
 
     warnings: list[str] = list(
@@ -1036,16 +1210,40 @@ def solve_waveform(
             arr_s = np.asarray(set_vals, dtype=float)
             arr_v = np.asarray(voltages, dtype=float)
             arr_i = np.asarray(currents, dtype=float)
-            if arr_s[0] > arr_s[-1]:
+            reversed_order = bool(arr_s[0] > arr_s[-1])
+            if reversed_order:
                 arr_s = arr_s[::-1]
                 arr_v = arr_v[::-1]
                 arr_i = arr_i[::-1]
             v_samples = np.interp(cycle_set_v, arr_s, arr_v)
             i_samples = np.interp(cycle_set_v, arr_s, arr_i)
+            if allow_extrapolation:
+                mask_lo = cycle_set_v < arr_s[0]
+                if np.any(mask_lo):
+                    orig_lo_idx = len(set_vals) - 1 if reversed_order else 0
+                    r_lo = _boundary_resistance_ohm(model, orig_lo_idx, voltages, currents)
+                    di_lo = (
+                        (cycle_set_v[mask_lo] - arr_s[0]) * load.open_circuit_scale
+                    ) / (r_lo + RIGOL_SOURCE_RESISTANCE_OHM)
+                    i_samples[mask_lo] = arr_i[0] + di_lo
+                    v_samples[mask_lo] = arr_v[0] + r_lo * di_lo
+                mask_hi = cycle_set_v > arr_s[-1]
+                if np.any(mask_hi):
+                    orig_hi_idx = 0 if reversed_order else len(set_vals) - 1
+                    r_hi = _boundary_resistance_ohm(model, orig_hi_idx, voltages, currents)
+                    di_hi = (
+                        (cycle_set_v[mask_hi] - arr_s[-1]) * load.open_circuit_scale
+                    ) / (r_hi + RIGOL_SOURCE_RESISTANCE_OHM)
+                    i_samples[mask_hi] = arr_i[-1] + di_hi
+                    v_samples[mask_hi] = arr_v[-1] + r_hi * di_hi
         else:
             solved = [
                 _solve_curve_pass_point(
-                    model, input_key="setting", target_si=float(sv), load=load
+                    model,
+                    input_key="setting",
+                    target_si=float(sv),
+                    load=load,
+                    allow_extrapolation=allow_extrapolation,
                 )[0]
                 for sv in cycle_set_v
             ]
@@ -1060,6 +1258,7 @@ def solve_waveform(
         )
 
     exceeds_hw = low_dc.point.exceeds_hardware_oc_limit or high_dc.point.exceeds_hardware_oc_limit
+    extrapolated = bool(low_dc.point.extrapolated or high_dc.point.extrapolated)
     advisory = _advisory_station_safety_message(
         settings=settings,
         channel=channel,
@@ -1079,6 +1278,7 @@ def solve_waveform(
         exceeds_hardware_oc_limit=exceeds_hw,
         warnings=tuple(warnings),
         advisory_safety_message=advisory,
+        extrapolated=extrapolated,
     )
 
 
@@ -1343,8 +1543,15 @@ def export_conversion_csv(
             stream.write(f"# Reference title: {curve.title}\n")
             if curve.source_path is not None:
                 stream.write(f"# Source path: {curve.source_path}\n")
-            if curve.source_sha256:
-                stream.write(f"# Source SHA-256: {curve.source_sha256}\n")
+            sha_hex = curve.source_sha256
+            if not sha_hex and curve.source_path is not None and curve.source_path.is_file():
+                digest = hashlib.sha256()
+                with curve.source_path.open("rb") as src_stream:
+                    for chunk in iter(lambda: src_stream.read(1024 * 256), b""):
+                        digest.update(chunk)
+                sha_hex = digest.hexdigest()
+            if sha_hex:
+                stream.write(f"# Source SHA-256: {sha_hex}\n")
             if curve.sample_id or curve.coordinate_label:
                 stream.write(
                     f"# Sample / Coordinate: {curve.sample_name or curve.sample_id} {curve.coordinate_label}\n"

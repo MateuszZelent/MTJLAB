@@ -7,6 +7,8 @@ from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from copy import deepcopy
+from datetime import UTC, datetime
+from decimal import Decimal, DecimalException, localcontext
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
@@ -24,17 +26,20 @@ from app.devices.rigol_dg1000z import (
     RigolBurstConfig, RigolChannelConfig, RigolCounterConfig, RigolCounterReading, RigolFrequencySweepConfig,
     RigolModulationConfig, RigolOutputConfig,
 )
+from app.devices.rigol_dg1000z.mtj_calculator import ActiveMtjLoadModel, ConstantResistanceModel
 from app.devices.rigol_dg1000z.ui.load_estimate import SampleLoadEstimateWidget
 from app.devices.rigol_dg1000z.ui.screen_preview import RigolScreenPreview
+from app.devices.rigol_dg1000z.ui.voltage_meters import RigolMtjVoltageMetersCard
 from app.domain.errors import SafetyViolation
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.manual_metadata import DeviceStateSnapshot, ManualMetadataValue
 from app.domain.quick_controls import (
+    _QUANTITY,
     QuickConfigureCommand,
     QuickControlCommand,
     step_quantity_text,
 )
 from app.domain.quantities import (
-    DIMENSION_FREQUENCY, DIMENSION_TIME, DIMENSION_VOLTAGE,
+    DIMENSION_FREQUENCY, DIMENSION_RESISTANCE, DIMENSION_TIME, DIMENSION_VOLTAGE,
     format_quantity_auto, parse_quantity,
 )
 from app.safety.rigol_current import (
@@ -78,6 +83,41 @@ class RigolConfigurationSnapshot:
     sync_enabled: bool = False
     sync_polarity: str = "NORM"
     sync_delay: str = "0 s"
+
+
+@dataclass(frozen=True, slots=True)
+class _EditorInputState:
+    """Exact editable state of one QuantityEditor, including display unit and draft flags."""
+
+    number: str
+    unit: str
+    is_draft: bool = False
+    input_was_rejected: bool = False
+
+    def text(self) -> str:
+        return f"{self.number.strip()} {self.unit}".strip()
+
+
+@dataclass(frozen=True, slots=True)
+class _RigolAcState:
+    """Editable AC carrier settings shared across SIN/SQU/RAMP/PULS/NOIS/USER."""
+
+    time_mode: str = "Frequency"
+    level_mode: str = "Amplitude / Offset"
+    frequency: _EditorInputState = _EditorInputState("1", "kHz")
+    period: _EditorInputState = _EditorInputState("1", "ms")
+    vpp: _EditorInputState = _EditorInputState("2", "mV")
+    offset: _EditorInputState = _EditorInputState("0", "mV")
+    high_level: _EditorInputState = _EditorInputState("1", "mV")
+    low_level: _EditorInputState = _EditorInputState("-1", "mV")
+    phase_deg: str = "0"
+
+
+@dataclass(frozen=True, slots=True)
+class _RigolDcState:
+    """Editable DC level kept independent from AC carrier settings."""
+
+    offset: _EditorInputState = _EditorInputState("0", "mV")
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +166,7 @@ class RigolPage(QWidget):
     quick_setpoint_requested = Signal(str, str)
     quick_control_draft_changed = Signal(str, str)
     calculator_requested = Signal()
+    manual_resistance_changed = Signal(int, str, str, str)
 
     LEVEL_MODE_AMPLITUDE_OFFSET = "Amplitude + Offset"
     LEVEL_MODE_HIGH_LOW = "High Level + Low Level (asymmetric)"
@@ -163,16 +204,45 @@ class RigolPage(QWidget):
             1: None,
             2: None,
         }
+        self._confirmed_carrier_recorded_at: dict[int, datetime | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_output_configs: dict[int, RigolOutputConfig | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_output_recorded_at: dict[int, datetime | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_modulation_configs: dict[int, RigolModulationConfig | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_sweep_configs: dict[int, RigolFrequencySweepConfig | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_burst_configs: dict[int, RigolBurstConfig | None] = {
+            1: None,
+            2: None,
+        }
+        self._confirmed_advanced_recorded_at: dict[tuple[int, str], datetime | None] = {}
         self._pending_advanced_requests: dict[tuple[int, str], int] = {}
         self._device_state_value = "disconnected"
         self._output_states = {1: False, 2: False}
         self._output_state_known = {1: False, 2: False}
         self._last_counter_reading: RigolCounterReading | None = None
+        self._last_counter_recorded_at: datetime | None = None
         self._execution_readbacks: dict[int, dict[str, object]] = {}
         self._last_execution_render = None
         self._execution_controlled = False
         self._control_window: _RigolFloatingControlsWindow | None = None
         self._control_placeholder: QWidget | None = None
+        self._calculator_load_models: dict[int, ActiveMtjLoadModel] = {}
+        self._syncing_from_calculator = False
+        self._last_manual_r_signature: dict[int, tuple[str, str, str]] = {}
         self._page_layout = QVBoxLayout(self)
         self._page_layout.setContentsMargins(0, 0, 0, 0)
         self._control_panel = QWidget(self)
@@ -314,11 +384,23 @@ class RigolPage(QWidget):
         self.pulse_trailing = _line("10 ns")
         self._level_syncing = False
         self._time_syncing = False
+        self._switching_mode = False
         self._visible_form_channel = 1
+        self._visible_form_waveform = "SIN"
+        self._visible_mod_type = "AM"
         self._channel_form_snapshots: dict[int, RigolConfigurationSnapshot] = {
             1: RigolConfigurationSnapshot(channel=1),
             2: RigolConfigurationSnapshot(channel=2),
         }
+        self._channel_ac_states: dict[int, _RigolAcState] = {
+            1: _RigolAcState(),
+            2: _RigolAcState(),
+        }
+        self._channel_dc_states: dict[int, _RigolDcState] = {
+            1: _RigolDcState(),
+            2: _RigolDcState(),
+        }
+        self._channel_mod_parameters: dict[tuple[int, str], str] = {}
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -442,6 +524,14 @@ class RigolPage(QWidget):
         insight = QWidget()
         insight_layout = QVBoxLayout(insight)
         insight_layout.setContentsMargins(10, 0, 0, 0)
+        insight_layout.setSpacing(10)
+        self.voltage_meters = RigolMtjVoltageMetersCard(insight)
+        self.voltage_meters.calculator_requested.connect(self.calculator_requested)
+        self.voltage_meters.resistance_edited.connect(self._quick_resistance_changed)
+        self.voltage_meters.unlink_requested.connect(self._unlink_calculator_curve)
+        self.sample_load_estimate.unlink_requested.connect(self._unlink_calculator_curve)
+        self.sample_load_estimate.calculator_requested.connect(self.calculator_requested)
+        insight_layout.addWidget(self.voltage_meters)
         self.preview_title = StrongBodyLabel("Waveform preview")
         self.preview_title.setObjectName("sectionTitle")
         waveform_preview = QWidget()
@@ -450,7 +540,7 @@ class RigolPage(QWidget):
         waveform_preview_layout.addWidget(self.preview_title)
         self.preview_plot = SpectrumPlotWidget(legend=False)
         self.preview_plot.set_labels(x="Normalized period", x_unit="", y="Voltage", y_unit="V")
-        self.preview_plot.setMinimumHeight(260)
+        self.preview_plot.setMinimumHeight(140)
         waveform_preview_layout.addWidget(self.preview_plot, 1)
         self.preview_tabs = FluentTabView(insight)
         self.preview_tabs.setObjectName("rigolPreviewTabs")
@@ -507,10 +597,9 @@ class RigolPage(QWidget):
         controller.result.connect(self._result)
         controller.error.connect(self._error)
         controller.state_changed.connect(self._device_state_changed)
-        self.waveform.currentTextChanged.connect(self._update_dynamic_controls)
+        self.waveform.currentTextChanged.connect(self._waveform_changed)
         self.level_mode.currentTextChanged.connect(self._level_representation_changed)
         self.time_mode.currentTextChanged.connect(self._time_representation_changed)
-        self.waveform.currentTextChanged.connect(self._update_preview)
         self.channel.currentTextChanged.connect(self._update_preview)
         self.channel.currentTextChanged.connect(self._selected_output_channel_changed)
         self.channel.currentTextChanged.connect(self._refresh_rigol_limits)
@@ -523,11 +612,8 @@ class RigolPage(QWidget):
         self.output_mode.currentTextChanged.connect(self._update_sample_load_estimate)
         for checkbox in (self.mod_enabled, self.sweep_enabled, self.burst_enabled):
             checkbox.stateChanged.connect(self._update_sample_load_estimate)
-        self.waveform.currentTextChanged.connect(self._update_combined_voltage_usage)
         self.level_mode.currentTextChanged.connect(self._update_combined_voltage_usage)
         self.load_settings_defaults()
-        self._sync_vpp_offset_from_levels()
-        self._sync_period_from_frequency()
         self._update_dynamic_controls()
         self._update_combined_voltage_usage()
         self._update_preview()
@@ -679,20 +765,35 @@ class RigolPage(QWidget):
         """Return all visible/basic channel drafts with explicit units."""
 
         values: dict[str, str] = {}
+        visible_channel = int(self.channel.currentText())
         for channel in (1, 2):
             snapshot = self.configuration_snapshot_for(channel)
+            ac_state = self._channel_ac_states.get(channel)
             high = parse_quantity(snapshot.high_level, DIMENSION_VOLTAGE).si_value
             low = parse_quantity(snapshot.low_level, DIMENSION_VOLTAGE).si_value
-            if channel == int(self.channel.currentText()):
-                values[f"rigol.{channel}.frequency"] = (
-                    snapshot.frequency if snapshot.time_mode == "Period" else self.frequency.text()
-                )
+            if channel == visible_channel:
+                if snapshot.waveform.upper() in {"DC", "NOIS"}:
+                    freq_text = (
+                        ac_state.frequency.text()
+                        if ac_state is not None
+                        else self.frequency.text()
+                    )
+                else:
+                    freq_text = (
+                        snapshot.frequency
+                        if snapshot.time_mode == "Period"
+                        else self.frequency.text()
+                    )
+                values[f"rigol.{channel}.frequency"] = freq_text
                 values[f"rigol.{channel}.high_level"] = self.high_level.text().strip()
                 values[f"rigol.{channel}.low_level"] = self.low_level.text().strip()
                 values[f"rigol.{channel}.amplitude"] = self.vpp.text().strip()
                 values[f"rigol.{channel}.offset"] = self.offset.text().strip()
             else:
-                values[f"rigol.{channel}.frequency"] = snapshot.frequency
+                if snapshot.waveform.upper() in {"DC", "NOIS"} and ac_state is not None:
+                    values[f"rigol.{channel}.frequency"] = ac_state.frequency.text()
+                else:
+                    values[f"rigol.{channel}.frequency"] = snapshot.frequency
                 values[f"rigol.{channel}.high_level"] = snapshot.high_level
                 values[f"rigol.{channel}.low_level"] = snapshot.low_level
                 values[f"rigol.{channel}.amplitude"] = format_quantity_auto(
@@ -734,28 +835,51 @@ class RigolPage(QWidget):
                 snapshot.waveform == "NOIS" and field == "frequency"
             ):
                 return
-            self._channel_form_snapshots[channel] = self._snapshot_with_quick_value(snapshot, field, text)
+            updated = self._snapshot_with_quick_value(snapshot, field, text)
+            self._channel_form_snapshots[channel] = updated
+            if snapshot.waveform.upper() == "DC":
+                self._channel_dc_states[channel] = _RigolDcState(
+                    offset=self._editor_state_from_text(
+                        text, DIMENSION_VOLTAGE, ("uV", "mV", "V"), "mV"
+                    )
+                )
+            else:
+                try:
+                    dim = DIMENSION_FREQUENCY if field == "frequency" else DIMENSION_VOLTAGE
+                    self._update_cached_ac_value(
+                        channel, field, parse_quantity(text, dim).si_value
+                    )
+                except ValueError:
+                    pass
             if projection_source:
                 self._publish_quick_control_snapshot(channel)
             return
         waveform = self.waveform.currentText()
         if (waveform == "DC" and field != "offset") or (waveform == "NOIS" and field == "frequency"):
             return
-        if field == "frequency":
+        if waveform == "DC":
+            self.offset.setText(text)
+            self._capture_dc_state(channel)
+        elif field == "frequency":
             self.frequency.setText(text)
             self._sync_period_from_frequency()
+            self._capture_ac_state(channel)
         elif field == "high_level":
             self.high_level.setText(text)
             self._sync_vpp_offset_from_levels()
+            self._capture_ac_state(channel)
         elif field == "low_level":
             self.low_level.setText(text)
             self._sync_vpp_offset_from_levels()
+            self._capture_ac_state(channel)
         elif field == "amplitude":
             self.vpp.setText(text)
             self._sync_levels_from_vpp_offset()
+            self._capture_ac_state(channel)
         else:
             self.offset.setText(text)
             self._sync_levels_from_vpp_offset()
+            self._capture_ac_state(channel)
         if projection_source:
             self._publish_quick_control_snapshot(channel)
 
@@ -816,7 +940,7 @@ class RigolPage(QWidget):
             # the baseline, limits and actual output state before the write.
             return "quick_setpoint", QuickControlCommand(target, text)
         has_numeric_drafts = (
-            any(editor.is_draft for editor in self._live_editors)
+            any(editor.is_draft for editor in self._active_mode_live_editors())
             if channel == int(self.channel.currentText())
             else bool(self._channel_numeric_drafts.get(channel))
         )
@@ -885,6 +1009,15 @@ class RigolPage(QWidget):
         applied = replace(requested, high_level_v=high, low_level_v=low,
                           frequency_hz=quantize_rigol_frequency(requested.frequency_hz))
         self._confirmed_carrier_configs[requested.channel] = applied
+        timestamps = getattr(self, "_confirmed_carrier_recorded_at", None)
+        if isinstance(timestamps, dict):
+            timestamps[requested.channel] = datetime.now(UTC)
+        waveform_upper = requested.waveform.upper()
+        offset_q = quantize_rigol_voltage((high + low) / 2)
+        if waveform_upper == "DC":
+            self._update_cached_dc_value(requested.channel, offset_q)
+        else:
+            self._update_cached_ac_carrier(requested.channel, applied)
         if requested.channel != int(self.channel.currentText()):
             return
         self._refresh_live_value_controls()
@@ -896,18 +1029,25 @@ class RigolPage(QWidget):
         previous_sync = self._level_syncing
         self._level_syncing = True
         try:
-            self.high_level.set_value_si(high)
-            self.low_level.set_value_si(low)
-            # The applied waveform is programmed as Vpp and offset. Render
-            # those wire values without float noise from the derived endpoints.
-            self.offset.set_value_si(quantize_rigol_voltage((high + low) / 2))
-            if requested.waveform.upper() != 'DC':
+            if waveform_upper == "DC":
+                # Keep AC HighL/LowL/Vpp/Frequency untouched when confirming DC.
+                self.offset.set_value_si(offset_q)
+            else:
+                self.high_level.set_value_si(high)
+                self.low_level.set_value_si(low)
+                # The applied waveform is programmed as Vpp and offset. Render
+                # those wire values without float noise from the derived endpoints.
+                self.offset.set_value_si(offset_q)
                 self.vpp.set_value_si(quantize_rigol_voltage(high - low))
-            if requested.waveform.upper() not in {'DC', 'NOIS'}:
-                self.frequency.set_value_si(applied.frequency_hz)
-                self._sync_period_from_frequency()
+                if waveform_upper != "NOIS":
+                    self.frequency.set_value_si(applied.frequency_hz)
+                    self._sync_period_from_frequency()
         finally:
             self._level_syncing = previous_sync
+        if waveform_upper == "DC":
+            self._capture_dc_state(requested.channel)
+        else:
+            self._capture_ac_state(requested.channel, waveform=waveform_upper)
         self._update_preview()
         self._publish_quick_control_snapshot(requested.channel)
 
@@ -1063,9 +1203,42 @@ class RigolPage(QWidget):
         parts = target.split(".")
         if len(parts) != 3 or parts[0] != "rigol" or parts[1] not in {"1", "2"}:
             return
+        channel = int(parts[1])
         field = parts[2]
-        self._record_confirmed_quick_readback(int(parts[1]), field, value_si)
+        self._record_confirmed_quick_readback(channel, field, value_si)
         if parts[1] != self.channel.currentText():
+            return
+        visible_waveform = self.waveform.currentText().upper()
+        confirmed_configs = getattr(self, "_confirmed_carrier_configs", None)
+        confirmed = (
+            confirmed_configs.get(channel)
+            if isinstance(confirmed_configs, dict)
+            else None
+        )
+        source_waveform = (
+            confirmed.waveform.upper() if confirmed is not None else visible_waveform
+        )
+        # Never let DC placeholder readback values (e.g. 1 Hz frequency or 0 Vpp)
+        # or NOIS frequency placeholders overwrite remembered AC settings, and
+        # never let a late readback from the previous mode clobber a switched view.
+        if source_waveform == "DC":
+            if field != "offset":
+                return
+            self._update_cached_dc_value(channel, value_si)
+            if visible_waveform != "DC":
+                return
+            if self.offset.is_draft:
+                return
+            self.offset.set_value_si(value_si)
+            self._capture_dc_state(channel)
+            return
+        if source_waveform == "NOIS" and field == "frequency":
+            return
+        if visible_waveform == "DC":
+            self._update_cached_ac_value(channel, field, value_si)
+            return
+        if visible_waveform == "NOIS" and field == "frequency":
+            self._update_cached_ac_value(channel, field, value_si)
             return
         editors = self._related_editors(field)
         if not editors or any(editor.is_draft for editor in editors):
@@ -1084,11 +1257,22 @@ class RigolPage(QWidget):
                 self._sync_vpp_offset_from_levels()
             else:
                 self._sync_levels_from_vpp_offset()
+        self._capture_ac_state(channel)
+
+    def _active_mode_live_editors(self) -> tuple[QuantityEditor, ...]:
+        waveform = self.waveform.currentText().upper()
+        if waveform == "DC":
+            return (self.offset,)
+        if waveform == "NOIS":
+            return (self.high_level, self.low_level, self.vpp, self.offset)
+        return tuple(self._live_editors)
 
     def _related_editors(self, field: str) -> tuple[QuantityEditor, ...]:
         if field == "frequency":
             return self.frequency, self.period
         if field in {"high_level", "low_level", "amplitude", "offset"}:
+            if self.waveform.currentText().upper() == "DC":
+                return (self.offset,)
             return self.high_level, self.low_level, self.vpp, self.offset
         return ()
 
@@ -1129,7 +1313,16 @@ class RigolPage(QWidget):
             self._refresh_rigol_output_controls()
         if channel != int(self.channel.currentText()):
             return
-        if frequency_hz is not None:
+        visible_waveform = self.waveform.currentText().upper()
+        if visible_waveform == "DC":
+            dc_value = high_level_v if high_level_v is not None else low_level_v
+            if dc_value is not None:
+                self.offset.setText(
+                    format_quantity_auto(quantize_rigol_voltage(dc_value), DIMENSION_VOLTAGE)
+                )
+                self._capture_dc_state(channel)
+            return
+        if frequency_hz is not None and visible_waveform != "NOIS":
             self.frequency.setText(
                 format_quantity_auto(frequency_hz, DIMENSION_FREQUENCY)
             )
@@ -1144,6 +1337,7 @@ class RigolPage(QWidget):
             )
         if high_level_v is not None or low_level_v is not None:
             self._sync_vpp_offset_from_levels()
+        self._capture_ac_state(channel)
 
     def apply_execution_event(
         self,
@@ -1232,6 +1426,11 @@ class RigolPage(QWidget):
         config = self._confirmed_carrier_configs.get(channel)
         if config is None or not math.isfinite(value):
             return
+        waveform = config.waveform.upper()
+        if waveform == "DC" and field != "offset":
+            return
+        if waveform == "NOIS" and field == "frequency":
+            return
         names = {"frequency": "frequency_hz", "high_level": "high_level_v", "low_level": "low_level_v"}
         if field in names:
             changes = {names[field]: value}
@@ -1239,11 +1438,17 @@ class RigolPage(QWidget):
             offset = (config.high_level_v + config.low_level_v) / 2
             changes = {"high_level_v": offset + value / 2, "low_level_v": offset - value / 2}
         elif field == "offset":
-            half_amplitude = (config.high_level_v - config.low_level_v) / 2
-            changes = {"high_level_v": value + half_amplitude, "low_level_v": value - half_amplitude}
+            if waveform == "DC":
+                changes = {"high_level_v": value, "low_level_v": value}
+            else:
+                half_amplitude = (config.high_level_v - config.low_level_v) / 2
+                changes = {"high_level_v": value + half_amplitude, "low_level_v": value - half_amplitude}
         else:
             return
         self._confirmed_carrier_configs[channel] = replace(config, **changes)
+        timestamps = getattr(self, "_confirmed_carrier_recorded_at", None)
+        if isinstance(timestamps, dict):
+            timestamps[channel] = datetime.now(UTC)
 
     @staticmethod
     def _set_help(widget: QWidget, title: str, text: str) -> None:
@@ -1423,6 +1628,7 @@ class RigolPage(QWidget):
             key = str(field.property("limitKey"))
             field.set_limits(*self._rigol_limit_values(key))
         self._update_combined_voltage_usage()
+        self._update_sample_load_estimate()
 
     def _update_combined_voltage_usage(self, *_args: object) -> None:
         """Show the one voltage budget used by every Rigol entry mode."""
@@ -1464,6 +1670,13 @@ class RigolPage(QWidget):
         self._clear_pending_output()
         self._pending_advanced_requests.clear()
         self._confirmed_carrier_configs = {1: None, 2: None}
+        self._confirmed_carrier_recorded_at = {1: None, 2: None}
+        self._confirmed_output_configs = {1: None, 2: None}
+        self._confirmed_output_recorded_at = {1: None, 2: None}
+        self._confirmed_modulation_configs = {1: None, 2: None}
+        self._confirmed_sweep_configs = {1: None, 2: None}
+        self._confirmed_burst_configs = {1: None, 2: None}
+        self._confirmed_advanced_recorded_at.clear()
         for channel in (1, 2):
             for mode in ("modulation", "sweep", "burst"):
                 self._confirmed_advanced_states[channel][mode] = None
@@ -1509,15 +1722,564 @@ class RigolPage(QWidget):
             sync_delay=str(defaults.get("sync_delay", fallback.sync_delay)),
         )
 
+    @staticmethod
+    def _compact_decimal(value: Decimal) -> str:
+        if not value:
+            return "0"
+        with localcontext() as context:
+            context.prec = max(context.prec, len(value.as_tuple().digits))
+            value = value.normalize()
+        return format(value, "f" if -6 <= value.adjusted() < 12 else "g")
+
+    @staticmethod
+    def _unit_scale(unit: str, dimension: str) -> Decimal:
+        return Decimal(str(parse_quantity(f"1 {unit}", dimension).si_value))
+
+    @staticmethod
+    def _editor_state(editor: QuantityEditor) -> _EditorInputState:
+        return _EditorInputState(
+            number=editor.number.text(),
+            unit=editor.unit.currentText(),
+            is_draft=editor.is_draft,
+            input_was_rejected=editor.input_was_rejected,
+        )
+
+    @classmethod
+    def _editor_state_from_si(
+        cls, value_si: float, unit: str, dimension: str
+    ) -> _EditorInputState:
+        if not math.isfinite(value_si):
+            raise ValueError("The value must be finite.")
+        if abs(value_si) < 1e-15:
+            return _EditorInputState("0", unit)
+        try:
+            scale = cls._unit_scale(unit, dimension)
+            number = cls._compact_decimal(Decimal(f"{value_si:.15g}") / scale)
+        except (ValueError, DecimalException):
+            number = f"{value_si:.15g}"
+        return _EditorInputState(number, unit)
+
+    @classmethod
+    def _editor_state_from_text(
+        cls,
+        text: str,
+        dimension: str,
+        allowed_units: tuple[str, ...],
+        default_unit: str,
+    ) -> _EditorInputState:
+        stripped = str(text).strip()
+        units_by_scale = {cls._unit_scale(unit, dimension): unit for unit in allowed_units}
+        match = _QUANTITY.fullmatch(stripped)
+        if match is not None:
+            raw_unit = match.group("unit").strip()
+            try:
+                scale = cls._unit_scale(raw_unit, dimension)
+                unit = units_by_scale.get(scale, raw_unit)
+                return _EditorInputState(match.group("number").strip(), unit)
+            except ValueError:
+                pass
+        try:
+            value_si = parse_quantity(stripped, dimension).si_value
+            return cls._editor_state_from_si(value_si, default_unit, dimension)
+        except ValueError:
+            return _EditorInputState(stripped, default_unit)
+
+    @staticmethod
+    def _restore_editor_state(editor: QuantityEditor, state: _EditorInputState) -> None:
+        if state.unit and editor.unit.findText(state.unit) < 0:
+            with QSignalBlocker(editor.unit):
+                editor.unit.addItem(state.unit)
+        editor.restore_input(
+            state.number,
+            state.unit or editor.unit.currentText(),
+            state.is_draft,
+            state.input_was_rejected,
+        )
+
+    @classmethod
+    def _dc_state_from_defaults(
+        cls, defaults: Mapping[str, object], snapshot: RigolConfigurationSnapshot
+    ) -> _RigolDcState:
+        raw_dc = defaults.get("dc_level")
+        if raw_dc is not None and str(raw_dc).strip():
+            return _RigolDcState(
+                offset=cls._editor_state_from_text(
+                    str(raw_dc), DIMENSION_VOLTAGE, ("uV", "mV", "V"), "mV"
+                )
+            )
+        if snapshot.waveform.upper() == "DC":
+            return _RigolDcState(
+                offset=cls._editor_state_from_text(
+                    snapshot.high_level, DIMENSION_VOLTAGE, ("uV", "mV", "V"), "mV"
+                )
+            )
+        try:
+            high_v = parse_quantity(snapshot.high_level, DIMENSION_VOLTAGE).si_value
+            low_v = parse_quantity(snapshot.low_level, DIMENSION_VOLTAGE).si_value
+            preferred = (
+                "mV"
+                if ("mV" in snapshot.high_level or "mV" in snapshot.low_level)
+                else ("V" if ("V" in snapshot.high_level or "V" in snapshot.low_level) else "mV")
+            )
+            return _RigolDcState(
+                offset=cls._editor_state_from_si(
+                    (high_v + low_v) / 2.0, preferred, DIMENSION_VOLTAGE
+                )
+            )
+        except ValueError:
+            return _RigolDcState()
+
+    @classmethod
+    def _ac_state_from_defaults(
+        cls, defaults: Mapping[str, object], snapshot: RigolConfigurationSnapshot
+    ) -> _RigolAcState:
+        fallback = RigolConfigurationSnapshot(channel=snapshot.channel)
+        time_mode = str(defaults.get("ac_time_mode", snapshot.time_mode))
+        level_mode = str(defaults.get("ac_level_mode", snapshot.level_mode))
+        freq_text = str(defaults.get("ac_frequency", snapshot.frequency))
+        phase_deg = str(defaults.get("ac_phase_deg", snapshot.phase_deg))
+        if "ac_high_level" in defaults and "ac_low_level" in defaults:
+            high_text = str(defaults["ac_high_level"])
+            low_text = str(defaults["ac_low_level"])
+        elif snapshot.waveform.upper() != "DC":
+            high_text = snapshot.high_level
+            low_text = snapshot.low_level
+        else:
+            # Legacy DC-only defaults had high_level == low_level == dc_level
+            # (Vpp = 0 V, invalid for AC). Seed AC with the standard safe defaults.
+            high_text = fallback.high_level
+            low_text = fallback.low_level
+        freq_state = cls._editor_state_from_text(
+            freq_text, DIMENSION_FREQUENCY, ("Hz", "kHz", "MHz"), "kHz"
+        )
+        try:
+            freq_hz = parse_quantity(freq_state.text(), DIMENSION_FREQUENCY).si_value
+            period_state = (
+                cls._editor_state_from_si(1.0 / freq_hz, "ms", DIMENSION_TIME)
+                if freq_hz > 0 and math.isfinite(1.0 / freq_hz)
+                else _EditorInputState("1", "ms")
+            )
+        except ValueError:
+            period_state = _EditorInputState("1", "ms")
+        high_state = cls._editor_state_from_text(
+            high_text, DIMENSION_VOLTAGE, ("uV", "mV", "V"), "mV"
+        )
+        low_state = cls._editor_state_from_text(
+            low_text, DIMENSION_VOLTAGE, ("uV", "mV", "V"), "mV"
+        )
+        preferred_unit = (
+            "mV"
+            if ("mV" in high_text or "mV" in low_text)
+            else ("uV" if ("uV" in high_text or "uV" in low_text) else ("V" if ("V" in high_text or "V" in low_text) else "mV"))
+        )
+        try:
+            high_v = parse_quantity(high_state.text(), DIMENSION_VOLTAGE).si_value
+            low_v = parse_quantity(low_state.text(), DIMENSION_VOLTAGE).si_value
+            vpp_state = cls._editor_state_from_si(
+                high_v - low_v, preferred_unit, DIMENSION_VOLTAGE
+            )
+            offset_state = cls._editor_state_from_si(
+                (high_v + low_v) / 2.0, preferred_unit, DIMENSION_VOLTAGE
+            )
+        except ValueError:
+            vpp_state = _EditorInputState("2", "mV")
+            offset_state = _EditorInputState("0", "mV")
+        return _RigolAcState(
+            time_mode=time_mode,
+            level_mode=level_mode,
+            frequency=freq_state,
+            period=period_state,
+            vpp=vpp_state,
+            offset=offset_state,
+            high_level=high_state,
+            low_level=low_state,
+            phase_deg=phase_deg,
+        )
+
+    def _capture_dc_state(self, channel: int) -> _RigolDcState:
+        state = _RigolDcState(offset=self._editor_state(self.offset))
+        self._channel_dc_states[channel] = state
+        # Preserve any programmatic edits made to hidden AC widgets while on DC,
+        # without ever reading self.offset (which currently holds the DC level)
+        # into AC state or letting stale inactive widgets clobber active values.
+        current_ac = self._channel_ac_states.get(channel)
+        if current_ac is not None:
+            changes: dict[str, object] = {}
+            time_mode = self.time_mode.currentText()
+            if time_mode != current_ac.time_mode:
+                changes["time_mode"] = time_mode
+            level_mode = (
+                "High Level / Low Level"
+                if self.level_mode.currentText() == self.LEVEL_MODE_HIGH_LOW
+                else "Amplitude / Offset"
+            )
+            if level_mode != current_ac.level_mode:
+                changes["level_mode"] = level_mode
+            phase_deg = self.phase.text().strip()
+            if phase_deg != current_ac.phase_deg:
+                changes["phase_deg"] = phase_deg
+            if time_mode == "Period":
+                period_state = self._editor_state(self.period)
+                if (
+                    period_state.number != current_ac.period.number
+                    or period_state.unit != current_ac.period.unit
+                ):
+                    changes["period"] = period_state
+                    try:
+                        freq_hz = self._frequency_from_period(self.period.value_si())
+                        changes["frequency"] = self._editor_state_from_si(
+                            freq_hz,
+                            current_ac.frequency.unit or "kHz",
+                            DIMENSION_FREQUENCY,
+                        )
+                    except (ValueError, SafetyViolation):
+                        pass
+            else:
+                freq_state = self._editor_state(self.frequency)
+                if (
+                    freq_state.number != current_ac.frequency.number
+                    or freq_state.unit != current_ac.frequency.unit
+                ):
+                    changes["frequency"] = freq_state
+                    try:
+                        freq_hz = self.frequency.value_si()
+                        if freq_hz > 0 and math.isfinite(1.0 / freq_hz):
+                            changes["period"] = self._editor_state_from_si(
+                                1.0 / freq_hz,
+                                current_ac.period.unit or "ms",
+                                DIMENSION_TIME,
+                            )
+                    except (ValueError, SafetyViolation):
+                        pass
+            if level_mode == "High Level / Low Level":
+                high_state = self._editor_state(self.high_level)
+                low_state = self._editor_state(self.low_level)
+                high_changed = (
+                    high_state.number != current_ac.high_level.number
+                    or high_state.unit != current_ac.high_level.unit
+                )
+                low_changed = (
+                    low_state.number != current_ac.low_level.number
+                    or low_state.unit != current_ac.low_level.unit
+                )
+                if high_changed:
+                    changes["high_level"] = high_state
+                if low_changed:
+                    changes["low_level"] = low_state
+                if high_changed or low_changed:
+                    try:
+                        high_v = self.high_level.value_si()
+                        low_v = self.low_level.value_si()
+                        changes["vpp"] = self._editor_state_from_si(
+                            high_v - low_v,
+                            current_ac.vpp.unit or "mV",
+                            DIMENSION_VOLTAGE,
+                        )
+                        changes["offset"] = self._editor_state_from_si(
+                            (high_v + low_v) / 2.0,
+                            current_ac.offset.unit or "mV",
+                            DIMENSION_VOLTAGE,
+                        )
+                    except (ValueError, SafetyViolation):
+                        pass
+            else:
+                vpp_state = self._editor_state(self.vpp)
+                if (
+                    vpp_state.number != current_ac.vpp.number
+                    or vpp_state.unit != current_ac.vpp.unit
+                ):
+                    changes["vpp"] = vpp_state
+                    try:
+                        vpp_v = self.vpp.value_si()
+                        ac_offset_v = parse_quantity(
+                            current_ac.offset.text(), DIMENSION_VOLTAGE
+                        ).si_value
+                        changes["high_level"] = self._editor_state_from_si(
+                            ac_offset_v + vpp_v / 2.0,
+                            current_ac.high_level.unit or "mV",
+                            DIMENSION_VOLTAGE,
+                        )
+                        changes["low_level"] = self._editor_state_from_si(
+                            ac_offset_v - vpp_v / 2.0,
+                            current_ac.low_level.unit or "mV",
+                            DIMENSION_VOLTAGE,
+                        )
+                    except (ValueError, SafetyViolation):
+                        pass
+            if changes:
+                self._channel_ac_states[channel] = replace(current_ac, **changes)
+        return state
+
+    def _capture_ac_state(
+        self, channel: int, *, waveform: str | None = None
+    ) -> _RigolAcState:
+        active_waveform = (waveform or self._visible_form_waveform).upper()
+        previous = self._channel_ac_states[channel]
+        if active_waveform == "NOIS":
+            time_mode = previous.time_mode
+            freq_state = previous.frequency
+            period_state = previous.period
+            phase_deg = previous.phase_deg
+        else:
+            time_mode = self.time_mode.currentText()
+            phase_deg = self.phase.text().strip()
+            if time_mode == "Period":
+                period_state = self._editor_state(self.period)
+                try:
+                    freq_hz = self._frequency_from_period(self.period.value_si())
+                    freq_state = self._editor_state_from_si(
+                        freq_hz,
+                        self.frequency.unit.currentText(),
+                        DIMENSION_FREQUENCY,
+                    )
+                except (ValueError, SafetyViolation):
+                    freq_state = self._editor_state(self.frequency)
+            else:
+                freq_state = self._editor_state(self.frequency)
+                try:
+                    freq_hz = self.frequency.value_si()
+                    if freq_hz > 0 and math.isfinite(1.0 / freq_hz):
+                        period_state = self._editor_state_from_si(
+                            1.0 / freq_hz,
+                            self.period.unit.currentText(),
+                            DIMENSION_TIME,
+                        )
+                    else:
+                        period_state = self._editor_state(self.period)
+                except (ValueError, SafetyViolation):
+                    period_state = self._editor_state(self.period)
+
+        level_mode = (
+            "High Level / Low Level"
+            if self.level_mode.currentText() == self.LEVEL_MODE_HIGH_LOW
+            else "Amplitude / Offset"
+        )
+        if level_mode == "High Level / Low Level":
+            high_state = self._editor_state(self.high_level)
+            low_state = self._editor_state(self.low_level)
+            try:
+                high_v = self.high_level.value_si()
+                low_v = self.low_level.value_si()
+                vpp_state = self._editor_state_from_si(
+                    high_v - low_v, self.vpp.unit.currentText(), DIMENSION_VOLTAGE
+                )
+                offset_state = self._editor_state_from_si(
+                    (high_v + low_v) / 2.0,
+                    self.offset.unit.currentText(),
+                    DIMENSION_VOLTAGE,
+                )
+            except (ValueError, SafetyViolation):
+                vpp_state = self._editor_state(self.vpp)
+                offset_state = self._editor_state(self.offset)
+        else:
+            vpp_state = self._editor_state(self.vpp)
+            offset_state = self._editor_state(self.offset)
+            try:
+                vpp_v = self.vpp.value_si()
+                offset_v = self.offset.value_si()
+                high_state = self._editor_state_from_si(
+                    offset_v + vpp_v / 2.0,
+                    self.high_level.unit.currentText(),
+                    DIMENSION_VOLTAGE,
+                )
+                low_state = self._editor_state_from_si(
+                    offset_v - vpp_v / 2.0,
+                    self.low_level.unit.currentText(),
+                    DIMENSION_VOLTAGE,
+                )
+            except (ValueError, SafetyViolation):
+                high_state = self._editor_state(self.high_level)
+                low_state = self._editor_state(self.low_level)
+
+        state = _RigolAcState(
+            time_mode=time_mode,
+            level_mode=level_mode,
+            frequency=freq_state,
+            period=period_state,
+            vpp=vpp_state,
+            offset=offset_state,
+            high_level=high_state,
+            low_level=low_state,
+            phase_deg=phase_deg,
+        )
+        self._channel_ac_states[channel] = state
+        return state
+
+    def _capture_active_mode_state(
+        self, channel: int, *, waveform: str | None = None
+    ) -> None:
+        active_waveform = (waveform or self._visible_form_waveform).upper()
+        if active_waveform == "DC":
+            self._capture_dc_state(channel)
+        else:
+            self._capture_ac_state(channel, waveform=active_waveform)
+
+    def _restore_dc_state(self, channel: int) -> None:
+        dc = self._channel_dc_states[channel]
+        ac = self._channel_ac_states.get(channel)
+        if ac is not None:
+            for hidden_editor, ac_editor_state in (
+                (self.frequency, ac.frequency),
+                (self.period, ac.period),
+                (self.vpp, ac.vpp),
+                (self.high_level, ac.high_level),
+                (self.low_level, ac.low_level),
+            ):
+                self._restore_editor_state(
+                    hidden_editor,
+                    replace(ac_editor_state, is_draft=False, input_was_rejected=False),
+                )
+        else:
+            for hidden_editor in (
+                self.frequency,
+                self.period,
+                self.vpp,
+                self.high_level,
+                self.low_level,
+            ):
+                hidden_editor.is_draft = False
+                hidden_editor.input_was_rejected = False
+        self._restore_editor_state(self.offset, dc.offset)
+
+    def _restore_ac_state(self, channel: int) -> None:
+        ac = self._channel_ac_states[channel]
+        with QSignalBlocker(self.time_mode):
+            self.time_mode.setCurrentText(ac.time_mode)
+        with QSignalBlocker(self.level_mode):
+            self.level_mode.setCurrentText(
+                self.LEVEL_MODE_HIGH_LOW
+                if ac.level_mode == "High Level / Low Level"
+                else self.LEVEL_MODE_AMPLITUDE_OFFSET
+            )
+        self._restore_editor_state(self.frequency, ac.frequency)
+        self._restore_editor_state(self.period, ac.period)
+        self._restore_editor_state(self.vpp, ac.vpp)
+        self._restore_editor_state(self.offset, ac.offset)
+        self._restore_editor_state(self.high_level, ac.high_level)
+        self._restore_editor_state(self.low_level, ac.low_level)
+        self.phase.setText(ac.phase_deg)
+
+    def _update_cached_dc_value(self, channel: int, value_si: float) -> None:
+        if not math.isfinite(value_si):
+            return
+        current = self._channel_dc_states.get(channel, _RigolDcState())
+        unit = current.offset.unit or "mV"
+        self._channel_dc_states[channel] = _RigolDcState(
+            offset=self._editor_state_from_si(value_si, unit, DIMENSION_VOLTAGE)
+        )
+
+    def _update_cached_ac_carrier(
+        self, channel: int, applied: RigolChannelConfig
+    ) -> None:
+        current = self._channel_ac_states.get(channel, _RigolAcState())
+        high = applied.high_level_v
+        low = applied.low_level_v
+        vpp = quantize_rigol_voltage(high - low)
+        offset = quantize_rigol_voltage((high + low) / 2.0)
+        changes: dict[str, object] = {
+            "high_level": self._editor_state_from_si(
+                high, current.high_level.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            "low_level": self._editor_state_from_si(
+                low, current.low_level.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            "vpp": self._editor_state_from_si(
+                vpp, current.vpp.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            "offset": self._editor_state_from_si(
+                offset, current.offset.unit or "mV", DIMENSION_VOLTAGE
+            ),
+        }
+        if applied.waveform.upper() != "NOIS":
+            freq_hz = applied.frequency_hz
+            changes["frequency"] = self._editor_state_from_si(
+                freq_hz, current.frequency.unit or "kHz", DIMENSION_FREQUENCY
+            )
+            if freq_hz > 0 and math.isfinite(1.0 / freq_hz):
+                changes["period"] = self._editor_state_from_si(
+                    1.0 / freq_hz, current.period.unit or "ms", DIMENSION_TIME
+                )
+            changes["phase_deg"] = f"{applied.phase_deg:.12g}"
+        self._channel_ac_states[channel] = replace(current, **changes)
+
+    def _update_cached_ac_value(
+        self, channel: int, field: str, value_si: float
+    ) -> None:
+        if not math.isfinite(value_si):
+            return
+        current = self._channel_ac_states.get(channel, _RigolAcState())
+        if field == "frequency":
+            freq_state = self._editor_state_from_si(
+                value_si, current.frequency.unit or "kHz", DIMENSION_FREQUENCY
+            )
+            period_state = (
+                self._editor_state_from_si(
+                    1.0 / value_si, current.period.unit or "ms", DIMENSION_TIME
+                )
+                if value_si > 0 and math.isfinite(1.0 / value_si)
+                else current.period
+            )
+            self._channel_ac_states[channel] = replace(
+                current, frequency=freq_state, period=period_state
+            )
+            return
+        try:
+            high_v = parse_quantity(current.high_level.text(), DIMENSION_VOLTAGE).si_value
+            low_v = parse_quantity(current.low_level.text(), DIMENSION_VOLTAGE).si_value
+        except ValueError:
+            high_v, low_v = 0.001, -0.001
+        if field == "high_level":
+            high_v = value_si
+        elif field == "low_level":
+            low_v = value_si
+        elif field == "amplitude":
+            center = (high_v + low_v) / 2.0
+            high_v, low_v = center + value_si / 2.0, center - value_si / 2.0
+        elif field == "offset":
+            amp = high_v - low_v
+            high_v, low_v = value_si + amp / 2.0, value_si - amp / 2.0
+        else:
+            return
+        self._channel_ac_states[channel] = replace(
+            current,
+            high_level=self._editor_state_from_si(
+                high_v, current.high_level.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            low_level=self._editor_state_from_si(
+                low_v, current.low_level.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            vpp=self._editor_state_from_si(
+                high_v - low_v, current.vpp.unit or "mV", DIMENSION_VOLTAGE
+            ),
+            offset=self._editor_state_from_si(
+                (high_v + low_v) / 2.0, current.offset.unit or "mV", DIMENSION_VOLTAGE
+            ),
+        )
+
     def load_settings_defaults(self) -> None:
         """Restore both persisted channel forms without issuing device commands."""
 
         self._channel_numeric_drafts.clear()
         self._channel_incomplete_forms.clear()
+        self._channel_mod_parameters.clear()
         self._channel_form_snapshots = {
             channel: self._snapshot_from_defaults(
                 channel,
                 self._station_settings.rigol.safety.channels[str(channel)].defaults,
+            )
+            for channel in (1, 2)
+        }
+        self._channel_dc_states = {
+            channel: self._dc_state_from_defaults(
+                self._station_settings.rigol.safety.channels[str(channel)].defaults,
+                self._channel_form_snapshots[channel],
+            )
+            for channel in (1, 2)
+        }
+        self._channel_ac_states = {
+            channel: self._ac_state_from_defaults(
+                self._station_settings.rigol.safety.channels[str(channel)].defaults,
+                self._channel_form_snapshots[channel],
             )
             for channel in (1, 2)
         }
@@ -1527,9 +2289,17 @@ class RigolPage(QWidget):
             )
             for channel in (1, 2)
         }
+        for channel in (1, 2):
+            defaults = self._channel_advanced_defaults[channel]
+            mod_kind = str(defaults.get("modulation_type", "AM"))
+            if "modulation_parameter" in defaults:
+                self._channel_mod_parameters[(channel, mod_kind)] = str(
+                    defaults["modulation_parameter"]
+                )
         self._visible_form_channel = int(self.channel.currentText())
         self._load_basic_snapshot(
-            self._channel_form_snapshots[self._visible_form_channel]
+            self._channel_form_snapshots[self._visible_form_channel],
+            channel=self._visible_form_channel,
         )
         self._load_advanced_defaults(
             self._channel_advanced_defaults[self._visible_form_channel]
@@ -1550,16 +2320,50 @@ class RigolPage(QWidget):
         """Return complete per-channel forms suitable for settings.yml persistence."""
 
         channel = int(self.channel.currentText())
+        self._capture_active_mode_state(channel)
+        self._channel_mod_parameters[(channel, self.mod_type.currentText())] = (
+            self.mod_parameter.text().strip()
+        )
         self._channel_advanced_defaults[channel] = self._advanced_defaults_snapshot()
         snapshots = self.configuration_snapshots()
         result: dict[int, dict[str, object]] = {}
-        for channel, snapshot in snapshots.items():
+        for ch, snapshot in snapshots.items():
             payload = asdict(snapshot)
             payload.pop("channel", None)
             payload["output_load_setting"] = payload.pop("output_load")
             payload["output_enabled"] = False
-            payload.update(self._channel_advanced_defaults[channel])
-            result[channel] = payload
+            ac = self._channel_ac_states.get(ch)
+            dc = self._channel_dc_states.get(ch)
+            if ac is not None:
+                ac_freq = ac.frequency.text()
+                try:
+                    parse_quantity(ac_freq, DIMENSION_FREQUENCY)
+                except ValueError:
+                    ac_freq = "1 kHz"
+                ac_high = ac.high_level.text()
+                ac_low = ac.low_level.text()
+                try:
+                    parse_quantity(ac_high, DIMENSION_VOLTAGE)
+                    parse_quantity(ac_low, DIMENSION_VOLTAGE)
+                except ValueError:
+                    ac_high, ac_low = "1 mV", "-1 mV"
+                if snapshot.waveform.upper() in {"DC", "NOIS"}:
+                    payload["frequency"] = ac_freq
+                payload["ac_time_mode"] = ac.time_mode
+                payload["ac_frequency"] = ac_freq
+                payload["ac_level_mode"] = ac.level_mode
+                payload["ac_high_level"] = ac_high
+                payload["ac_low_level"] = ac_low
+                payload["ac_phase_deg"] = ac.phase_deg
+            if dc is not None:
+                dc_level = dc.offset.text()
+                try:
+                    parse_quantity(dc_level, DIMENSION_VOLTAGE)
+                except ValueError:
+                    dc_level = "0 mV"
+                payload["dc_level"] = dc_level
+            payload.update(self._channel_advanced_defaults[ch])
+            result[ch] = payload
         return result
 
     def _advanced_defaults_snapshot(self) -> dict[str, object]:
@@ -1607,14 +2411,33 @@ class RigolPage(QWidget):
         def text(name: str, fallback: str) -> str:
             return str(defaults.get(name, fallback))
 
-        self.sample_load_estimate.load_defaults(defaults)
+        linked = self._calculator_load_models.get(self._visible_form_channel)
+        self._syncing_from_calculator = True
+        try:
+            self.sample_load_estimate.set_linked_model(linked)
+            if linked is None or not linked.is_measured_curve:
+                if linked is None:
+                    self.sample_load_estimate.load_defaults(defaults)
+                else:
+                    self.sample_load_estimate.inputs_changed.emit()
+            else:
+                self.sample_load_estimate.inputs_changed.emit()
+        finally:
+            self._syncing_from_calculator = False
         self.mod_enabled.setChecked(bool(defaults.get("modulation_enabled", False)))
-        self.mod_type.setCurrentText(text("modulation_type", "AM"))
-        self.mod_source.setCurrentText(text("modulation_source", "INT"))
+        mod_type = text("modulation_type", "AM")
+        with QSignalBlocker(self.mod_type):
+            self.mod_type.setCurrentText(mod_type)
+        self._visible_mod_type = mod_type
+        with QSignalBlocker(self.mod_source):
+            self.mod_source.setCurrentText(text("modulation_source", "INT"))
         self.mod_rate.setText(text("modulation_rate", "1 kHz"))
         self.mod_shape.setCurrentText(text("modulation_shape", "SIN"))
         self.mod_polarity.setCurrentText(text("modulation_polarity", "POS"))
-        self.mod_parameter.setText(text("modulation_parameter", "50"))
+        mod_param = text("modulation_parameter", "50")
+        self.mod_parameter.setText(mod_param)
+        self._channel_mod_parameters[(self._visible_form_channel, mod_type)] = mod_param
+        self._update_modulation_parameter_ui(mod_type, preserve_current=True)
         self.sweep_enabled.setChecked(bool(defaults.get("sweep_enabled", False)))
         self.sweep_start.setText(text("sweep_start", "100 Hz"))
         self.sweep_stop.setText(text("sweep_stop", "1 kHz"))
@@ -1794,22 +2617,66 @@ class RigolPage(QWidget):
             sync_delay=visible.sync_delay,
         )
 
+    @staticmethod
+    def _numeric_output_load_ohm(raw_load: object) -> float | None:
+        if raw_load is None or isinstance(raw_load, bool):
+            return None
+        if isinstance(raw_load, (int, float)):
+            value = float(raw_load)
+            return value if math.isfinite(value) and value > 0 else None
+        text = str(raw_load).strip().upper()
+        if not text or text in {"HIGHZ", "INF", "INFINITY"}:
+            return None
+        try:
+            value = float(text)
+            return value if math.isfinite(value) and value > 0 else None
+        except ValueError:
+            pass
+        try:
+            parsed = parse_quantity(text, DIMENSION_RESISTANCE).si_value
+            return parsed if math.isfinite(parsed) and parsed > 0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _modulation_parameter_spec(
+        modulation_type: str,
+    ) -> tuple[str | None, str, str]:
+        specs: dict[str, tuple[str | None, str, str]] = {
+            "AM": (None, "%", "AM depth"),
+            "FM": (DIMENSION_FREQUENCY, "Hz", "FM deviation"),
+            "PM": (None, "deg", "PM phase deviation"),
+            "ASK": (DIMENSION_VOLTAGE, "V", "ASK amplitude"),
+            "FSK": (DIMENSION_FREQUENCY, "Hz", "FSK hop frequency"),
+            "PSK": (None, "deg", "PSK phase"),
+            "PWM": (None, "%", "PWM duty deviation"),
+        }
+        return specs.get(modulation_type.upper(), (None, "1", "modulation parameter"))
+
     def manual_metadata_values(self) -> tuple[ManualMetadataValue, ...]:
-        """Return confirmed Rigol carrier and counter values without I/O."""
+        """Return confirmed Rigol carrier, output, advanced, and counter values without I/O."""
 
         values: list[ManualMetadataValue] = []
+        seen_keys: set[str] = set()
 
         def add(
             key: str,
             label: str,
             dimension: str | None,
             unit: str,
-            value: float,
+            value: float | None,
             *,
             source: str,
+            recorded_at_utc: datetime | None = None,
         ) -> None:
-            if not math.isfinite(float(value)):
+            if (
+                key in seen_keys
+                or value is None
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+            ):
                 return
+            seen_keys.add(key)
             values.append(
                 ManualMetadataValue(
                     key=key,
@@ -1819,47 +2686,276 @@ class RigolPage(QWidget):
                     unit=unit,
                     value_si=float(value),
                     source=source,
+                    recorded_at_utc=recorded_at_utc,
                 )
             )
 
-        for channel, config in sorted(self._confirmed_carrier_configs.items()):
-            if config is None:
-                continue
+        for channel in (1, 2):
             prefix = f"rigol.{channel}"
-            add(
-                f"{prefix}.frequency_hz",
-                f"Rigol CH{channel} · frequency",
-                DIMENSION_FREQUENCY,
-                "Hz",
-                config.frequency_hz,
-                source="last confirmed Rigol carrier configuration",
-            )
-            add(
-                f"{prefix}.high_level_v",
-                f"Rigol CH{channel} · high level",
-                DIMENSION_VOLTAGE,
-                "V",
-                config.high_level_v,
-                source="last confirmed Rigol carrier configuration",
-            )
-            add(
-                f"{prefix}.low_level_v",
-                f"Rigol CH{channel} · low level",
-                DIMENSION_VOLTAGE,
-                "V",
-                config.low_level_v,
-                source="last confirmed Rigol carrier configuration",
-            )
-            add(
-                f"{prefix}.phase_deg",
-                f"Rigol CH{channel} · phase",
-                None,
-                "deg",
-                config.phase_deg,
-                source="last confirmed Rigol carrier configuration",
-            )
+            config = self._confirmed_carrier_configs.get(channel)
+            carrier_at = self._confirmed_carrier_recorded_at.get(channel)
+            output_cfg = self._confirmed_output_configs.get(channel)
+            output_at = self._confirmed_output_recorded_at.get(channel)
+            if config is not None:
+                add(
+                    f"{prefix}.frequency_hz",
+                    f"Rigol CH{channel} · frequency",
+                    DIMENSION_FREQUENCY,
+                    "Hz",
+                    config.frequency_hz,
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                add(
+                    f"{prefix}.high_level_v",
+                    f"Rigol CH{channel} · high level",
+                    DIMENSION_VOLTAGE,
+                    "V",
+                    config.high_level_v,
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                add(
+                    f"{prefix}.low_level_v",
+                    f"Rigol CH{channel} · low level",
+                    DIMENSION_VOLTAGE,
+                    "V",
+                    config.low_level_v,
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                add(
+                    f"{prefix}.amplitude_vpp_v",
+                    f"Rigol CH{channel} · amplitude (Vpp)",
+                    DIMENSION_VOLTAGE,
+                    "V",
+                    config.high_level_v - config.low_level_v,
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                add(
+                    f"{prefix}.offset_v",
+                    f"Rigol CH{channel} · offset",
+                    DIMENSION_VOLTAGE,
+                    "V",
+                    0.5 * (config.high_level_v + config.low_level_v),
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                add(
+                    f"{prefix}.phase_deg",
+                    f"Rigol CH{channel} · phase",
+                    None,
+                    "deg",
+                    config.phase_deg,
+                    source="last confirmed Rigol carrier configuration",
+                    recorded_at_utc=carrier_at,
+                )
+                raw_load = (
+                    output_cfg.output_load
+                    if output_cfg is not None
+                    else config.output_load
+                )
+                load_ohm = self._numeric_output_load_ohm(raw_load)
+                if load_ohm is not None:
+                    add(
+                        f"{prefix}.output_load_ohm",
+                        f"Rigol CH{channel} · output load",
+                        DIMENSION_RESISTANCE,
+                        "ohm",
+                        load_ohm,
+                        source=(
+                            "last confirmed Rigol output configuration"
+                            if output_cfg is not None
+                            else "last confirmed Rigol carrier configuration"
+                        ),
+                        recorded_at_utc=output_at if output_cfg is not None else carrier_at,
+                    )
+                if config.square_duty_percent is not None:
+                    add(
+                        f"{prefix}.square_duty_percent",
+                        f"Rigol CH{channel} · square duty",
+                        None,
+                        "%",
+                        config.square_duty_percent,
+                        source="last confirmed Rigol carrier configuration",
+                        recorded_at_utc=carrier_at,
+                    )
+                if config.ramp_symmetry_percent is not None:
+                    add(
+                        f"{prefix}.ramp_symmetry_percent",
+                        f"Rigol CH{channel} · ramp symmetry",
+                        None,
+                        "%",
+                        config.ramp_symmetry_percent,
+                        source="last confirmed Rigol carrier configuration",
+                        recorded_at_utc=carrier_at,
+                    )
+                if config.pulse_width_s is not None:
+                    add(
+                        f"{prefix}.pulse_width_s",
+                        f"Rigol CH{channel} · pulse width",
+                        DIMENSION_TIME,
+                        "s",
+                        config.pulse_width_s,
+                        source="last confirmed Rigol carrier configuration",
+                        recorded_at_utc=carrier_at,
+                    )
+                if config.pulse_leading_s is not None:
+                    add(
+                        f"{prefix}.pulse_leading_s",
+                        f"Rigol CH{channel} · pulse leading edge",
+                        DIMENSION_TIME,
+                        "s",
+                        config.pulse_leading_s,
+                        source="last confirmed Rigol carrier configuration",
+                        recorded_at_utc=carrier_at,
+                    )
+                if config.pulse_trailing_s is not None:
+                    add(
+                        f"{prefix}.pulse_trailing_s",
+                        f"Rigol CH{channel} · pulse trailing edge",
+                        DIMENSION_TIME,
+                        "s",
+                        config.pulse_trailing_s,
+                        source="last confirmed Rigol carrier configuration",
+                        recorded_at_utc=carrier_at,
+                    )
+
+            if output_cfg is not None:
+                load_ohm = self._numeric_output_load_ohm(output_cfg.output_load)
+                if load_ohm is not None:
+                    add(
+                        f"{prefix}.output_load_ohm",
+                        f"Rigol CH{channel} · output load",
+                        DIMENSION_RESISTANCE,
+                        "ohm",
+                        load_ohm,
+                        source="last confirmed Rigol output configuration",
+                        recorded_at_utc=output_at,
+                    )
+                add(
+                    f"{prefix}.sync_delay_s",
+                    f"Rigol CH{channel} · SYNC delay",
+                    DIMENSION_TIME,
+                    "s",
+                    output_cfg.sync_delay_s,
+                    source="last confirmed Rigol output configuration",
+                    recorded_at_utc=output_at,
+                )
+
+            adv_states = self._confirmed_advanced_states.get(channel, {})
+            mod_cfg = self._confirmed_modulation_configs.get(channel)
+            if (
+                mod_cfg is not None
+                and mod_cfg.enabled
+                and adv_states.get("modulation") is True
+            ):
+                mod_at = self._confirmed_advanced_recorded_at.get((channel, "modulation"))
+                add(
+                    f"{prefix}.modulation.rate_hz",
+                    f"Rigol CH{channel} · modulation rate",
+                    DIMENSION_FREQUENCY,
+                    "Hz",
+                    mod_cfg.rate_hz,
+                    source="last confirmed Rigol modulation configuration",
+                    recorded_at_utc=mod_at,
+                )
+                param_dim, param_unit, param_desc = self._modulation_parameter_spec(
+                    mod_cfg.modulation_type
+                )
+                add(
+                    f"{prefix}.modulation.parameter",
+                    f"Rigol CH{channel} · {param_desc}",
+                    param_dim,
+                    param_unit,
+                    mod_cfg.parameter,
+                    source="last confirmed Rigol modulation configuration",
+                    recorded_at_utc=mod_at,
+                )
+
+            sweep_cfg = self._confirmed_sweep_configs.get(channel)
+            if (
+                sweep_cfg is not None
+                and sweep_cfg.enabled
+                and adv_states.get("sweep") is True
+            ):
+                sweep_at = self._confirmed_advanced_recorded_at.get((channel, "sweep"))
+                add(
+                    f"{prefix}.sweep.start_hz",
+                    f"Rigol CH{channel} · sweep start frequency",
+                    DIMENSION_FREQUENCY,
+                    "Hz",
+                    sweep_cfg.start_hz,
+                    source="last confirmed Rigol sweep configuration",
+                    recorded_at_utc=sweep_at,
+                )
+                add(
+                    f"{prefix}.sweep.stop_hz",
+                    f"Rigol CH{channel} · sweep stop frequency",
+                    DIMENSION_FREQUENCY,
+                    "Hz",
+                    sweep_cfg.stop_hz,
+                    source="last confirmed Rigol sweep configuration",
+                    recorded_at_utc=sweep_at,
+                )
+                add(
+                    f"{prefix}.sweep.duration_s",
+                    f"Rigol CH{channel} · sweep duration",
+                    DIMENSION_TIME,
+                    "s",
+                    sweep_cfg.duration_s,
+                    source="last confirmed Rigol sweep configuration",
+                    recorded_at_utc=sweep_at,
+                )
+
+            burst_cfg = self._confirmed_burst_configs.get(channel)
+            if (
+                burst_cfg is not None
+                and burst_cfg.enabled
+                and adv_states.get("burst") is True
+            ):
+                burst_at = self._confirmed_advanced_recorded_at.get((channel, "burst"))
+                add(
+                    f"{prefix}.burst.cycles_count",
+                    f"Rigol CH{channel} · burst cycles",
+                    None,
+                    "count",
+                    float(burst_cfg.cycles),
+                    source="last confirmed Rigol burst configuration",
+                    recorded_at_utc=burst_at,
+                )
+                add(
+                    f"{prefix}.burst.period_s",
+                    f"Rigol CH{channel} · burst period",
+                    DIMENSION_TIME,
+                    "s",
+                    burst_cfg.period_s,
+                    source="last confirmed Rigol burst configuration",
+                    recorded_at_utc=burst_at,
+                )
+                add(
+                    f"{prefix}.burst.delay_s",
+                    f"Rigol CH{channel} · burst delay",
+                    DIMENSION_TIME,
+                    "s",
+                    burst_cfg.delay_s,
+                    source="last confirmed Rigol burst configuration",
+                    recorded_at_utc=burst_at,
+                )
+                add(
+                    f"{prefix}.burst.phase_deg",
+                    f"Rigol CH{channel} · burst phase",
+                    None,
+                    "deg",
+                    burst_cfg.phase_deg,
+                    source="last confirmed Rigol burst configuration",
+                    recorded_at_utc=burst_at,
+                )
+
         counter = self._last_counter_reading
         if counter is not None:
+            counter_at = self._last_counter_recorded_at
             add(
                 "rigol.counter.frequency_hz",
                 "Rigol counter · frequency",
@@ -1867,6 +2963,7 @@ class RigolPage(QWidget):
                 "Hz",
                 counter.frequency_hz,
                 source="last confirmed Rigol counter reading",
+                recorded_at_utc=counter_at,
             )
             add(
                 "rigol.counter.period_s",
@@ -1875,6 +2972,7 @@ class RigolPage(QWidget):
                 "s",
                 counter.period_s,
                 source="last confirmed Rigol counter reading",
+                recorded_at_utc=counter_at,
             )
             add(
                 "rigol.counter.duty_percent",
@@ -1883,6 +2981,7 @@ class RigolPage(QWidget):
                 "%",
                 counter.duty_percent,
                 source="last confirmed Rigol counter reading",
+                recorded_at_utc=counter_at,
             )
             add(
                 "rigol.counter.positive_width_s",
@@ -1891,6 +2990,7 @@ class RigolPage(QWidget):
                 "s",
                 counter.positive_width_s,
                 source="last confirmed Rigol counter reading",
+                recorded_at_utc=counter_at,
             )
             add(
                 "rigol.counter.negative_width_s",
@@ -1899,8 +2999,108 @@ class RigolPage(QWidget):
                 "s",
                 counter.negative_width_s,
                 source="last confirmed Rigol counter reading",
+                recorded_at_utc=counter_at,
             )
         return tuple(values)
+
+    def station_state_snapshot(
+        self,
+        *,
+        idn: str = "",
+        connection_state: str | None = None,
+    ) -> DeviceStateSnapshot:
+        """Return a non-blocking cached snapshot of Rigol CH1/CH2 settings without I/O."""
+
+        state = (
+            (connection_state or self._device_state_value or "disconnected")
+            .strip()
+            .lower()
+            .replace(" ", "_")
+        )
+        attributes: dict[str, str | bool | int | float | None] = {}
+        for channel in (1, 2):
+            prefix = f"ch{channel}"
+            carrier = self._confirmed_carrier_configs.get(channel)
+            output_cfg = self._confirmed_output_configs.get(channel)
+            adv_states = self._confirmed_advanced_states.get(channel, {})
+            mod_cfg = self._confirmed_modulation_configs.get(channel)
+            sweep_cfg = self._confirmed_sweep_configs.get(channel)
+            burst_cfg = self._confirmed_burst_configs.get(channel)
+
+            raw_load = (
+                output_cfg.output_load
+                if output_cfg is not None
+                else (carrier.output_load if carrier is not None else None)
+            )
+            load_attr: str | float | None
+            if raw_load is None:
+                load_attr = None
+            elif isinstance(raw_load, str) and raw_load.strip().upper() in {
+                "HIGHZ",
+                "INF",
+                "INFINITY",
+            }:
+                load_attr = "HIGHZ"
+            else:
+                numeric_load = self._numeric_output_load_ohm(raw_load)
+                load_attr = numeric_load if numeric_load is not None else str(raw_load)
+
+            mod_active = adv_states.get("modulation") is True and mod_cfg is not None
+            sweep_active = adv_states.get("sweep") is True and sweep_cfg is not None
+            burst_active = adv_states.get("burst") is True and burst_cfg is not None
+
+            attributes[f"{prefix}.output_enabled"] = (
+                bool(self._output_states[channel])
+                if self._output_state_known.get(channel)
+                else None
+            )
+            attributes[f"{prefix}.waveform"] = (
+                str(carrier.waveform) if carrier is not None else None
+            )
+            attributes[f"{prefix}.output_load"] = load_attr
+            attributes[f"{prefix}.output_polarity"] = (
+                str(output_cfg.polarity) if output_cfg is not None else None
+            )
+            attributes[f"{prefix}.output_mode"] = (
+                str(output_cfg.mode) if output_cfg is not None else None
+            )
+            attributes[f"{prefix}.gate_polarity"] = (
+                str(output_cfg.gate_polarity) if output_cfg is not None else None
+            )
+            attributes[f"{prefix}.sync_enabled"] = (
+                bool(output_cfg.sync_enabled) if output_cfg is not None else None
+            )
+            attributes[f"{prefix}.sync_polarity"] = (
+                str(output_cfg.sync_polarity) if output_cfg is not None else None
+            )
+            attributes[f"{prefix}.modulation_enabled"] = adv_states.get("modulation")
+            attributes[f"{prefix}.modulation_type"] = (
+                str(mod_cfg.modulation_type) if mod_active else None
+            )
+            attributes[f"{prefix}.modulation_source"] = (
+                str(mod_cfg.source) if mod_active else None
+            )
+            attributes[f"{prefix}.modulation_shape"] = (
+                str(mod_cfg.internal_shape) if mod_active else None
+            )
+            attributes[f"{prefix}.sweep_enabled"] = adv_states.get("sweep")
+            attributes[f"{prefix}.sweep_spacing"] = (
+                str(sweep_cfg.spacing) if sweep_active else None
+            )
+            attributes[f"{prefix}.burst_enabled"] = adv_states.get("burst")
+            attributes[f"{prefix}.burst_mode"] = (
+                str(burst_cfg.mode) if burst_active else None
+            )
+
+        return DeviceStateSnapshot(
+            device_id="rigol",
+            device_label="Rigol DG1032Z",
+            connection_state=state,
+            captured_at_utc=datetime.now(UTC),
+            idn=idn,
+            numeric_values=self.manual_metadata_values(),
+            attributes=attributes,
+        )
 
     @staticmethod
     def _format_voltage(value_v: float, preferred_unit: str | None = None) -> str:
@@ -2202,6 +3402,15 @@ class RigolPage(QWidget):
             self._confirmed_advanced_states[request.channel][mode] = bool(
                 getattr(request.payload, "enabled")
             )
+            self._confirmed_advanced_recorded_at[(request.channel, mode)] = datetime.now(
+                UTC
+            )
+            if isinstance(request.payload, RigolModulationConfig):
+                self._confirmed_modulation_configs[request.channel] = request.payload
+            elif isinstance(request.payload, RigolFrequencySweepConfig):
+                self._confirmed_sweep_configs[request.channel] = request.payload
+            elif isinstance(request.payload, RigolBurstConfig):
+                self._confirmed_burst_configs[request.channel] = request.payload
         self._refresh_confirmed_advanced_controls()
 
     def set_capabilities(self, capabilities: object) -> None:
@@ -2263,8 +3472,17 @@ class RigolPage(QWidget):
             for channel in (1, 2):
                 self._set_rigol_channel_output_unknown(channel)
                 self._confirmed_carrier_configs[channel] = None
+                self._confirmed_carrier_recorded_at[channel] = None
+                self._confirmed_output_configs[channel] = None
+                self._confirmed_output_recorded_at[channel] = None
+                self._confirmed_modulation_configs[channel] = None
+                self._confirmed_sweep_configs[channel] = None
+                self._confirmed_burst_configs[channel] = None
                 for mode in ("modulation", "sweep", "burst"):
                     self._confirmed_advanced_states[channel][mode] = None
+                    self._confirmed_advanced_recorded_at.pop((channel, mode), None)
+            self._last_counter_reading = None
+            self._last_counter_recorded_at = None
             # Never let a late configure completion resume an energising
             # transaction after a connection or fault transition.
             self._pending_output_enable = False
@@ -2281,6 +3499,10 @@ class RigolPage(QWidget):
         next_channel = int(value)
         if previous_channel != next_channel:
             self._stop_live_arrow_repeats()
+            self._capture_active_mode_state(previous_channel)
+            self._channel_mod_parameters[
+                (previous_channel, self.mod_type.currentText())
+            ] = self.mod_parameter.text().strip()
             try:
                 self._channel_form_snapshots[previous_channel] = replace(
                     self.configuration_snapshot(), channel=previous_channel,
@@ -2291,17 +3513,21 @@ class RigolPage(QWidget):
                     channel=previous_channel,
                 )
             incomplete = previous_channel in self._channel_incomplete_forms
+            active_editors = self._active_mode_live_editors()
             self._channel_numeric_drafts[previous_channel] = {
                 editor: (editor.number.text(), editor.unit.currentText(), editor.is_draft, editor.input_was_rejected)
-                for editor in self._live_editors if incomplete or editor.is_draft
+                for editor in active_editors if incomplete or editor.is_draft
             }
             self._channel_advanced_defaults[
                 previous_channel
             ] = self._advanced_defaults_snapshot()
             self._visible_form_channel = next_channel
-            self._load_basic_snapshot(self._channel_incomplete_forms.pop(
-                next_channel, self._channel_form_snapshots[next_channel],
-            ))
+            self._load_basic_snapshot(
+                self._channel_incomplete_forms.pop(
+                    next_channel, self._channel_form_snapshots[next_channel],
+                ),
+                channel=next_channel,
+            )
             for editor, draft in self._channel_numeric_drafts.pop(next_channel, {}).items():
                 editor.restore_input(*draft)
             self._load_advanced_defaults(self._channel_advanced_defaults[next_channel])
@@ -2311,23 +3537,16 @@ class RigolPage(QWidget):
         if self.execution_badge.isVisible():
             self._render_execution_channel(int(value))
 
-    def _load_basic_snapshot(self, snapshot: RigolConfigurationSnapshot) -> None:
+    def _load_basic_snapshot(
+        self, snapshot: RigolConfigurationSnapshot, *, channel: int | None = None
+    ) -> None:
         """Display one channel's cached form state without issuing device commands."""
 
-        self.waveform.setCurrentText(snapshot.waveform)
-        with QSignalBlocker(self.time_mode):
-            self.time_mode.setCurrentText(snapshot.time_mode)
-        self.frequency.setText(snapshot.frequency)
-        with QSignalBlocker(self.level_mode):
-            self.level_mode.setCurrentText(
-                self.LEVEL_MODE_HIGH_LOW
-                if snapshot.level_mode == "High Level / Low Level"
-                else self.LEVEL_MODE_AMPLITUDE_OFFSET
-            )
-        self.high_level.setText(snapshot.high_level)
-        self.low_level.setText(snapshot.low_level)
+        target_channel = channel if channel is not None else snapshot.channel
+        with QSignalBlocker(self.waveform):
+            self.waveform.setCurrentText(snapshot.waveform)
+        self._visible_form_waveform = snapshot.waveform
         self.load.setText(snapshot.output_load)
-        self.phase.setText(snapshot.phase_deg)
         self.duty.setText(snapshot.square_duty_percent)
         self.ramp_symmetry.setText(snapshot.ramp_symmetry_percent)
         self.pulse_width.setText(snapshot.pulse_width)
@@ -2339,9 +3558,30 @@ class RigolPage(QWidget):
         self.sync_enabled.setChecked(snapshot.sync_enabled)
         self.sync_polarity.setCurrentText(snapshot.sync_polarity)
         self.sync_delay.setText(snapshot.sync_delay)
-        self._sync_period_from_frequency()
-        self._sync_vpp_offset_from_levels()
+        if target_channel in self._channel_ac_states:
+            self._restore_ac_state(target_channel)
+        else:
+            with QSignalBlocker(self.time_mode):
+                self.time_mode.setCurrentText(snapshot.time_mode)
+            self.frequency.setText(snapshot.frequency)
+            with QSignalBlocker(self.level_mode):
+                self.level_mode.setCurrentText(
+                    self.LEVEL_MODE_HIGH_LOW
+                    if snapshot.level_mode == "High Level / Low Level"
+                    else self.LEVEL_MODE_AMPLITUDE_OFFSET
+                )
+            self.high_level.setText(snapshot.high_level)
+            self.low_level.setText(snapshot.low_level)
+            self.phase.setText(snapshot.phase_deg)
+            self._sync_period_from_frequency()
+            self._sync_vpp_offset_from_levels()
+        if snapshot.waveform.upper() == "DC":
+            if target_channel in self._channel_dc_states:
+                self._restore_dc_state(target_channel)
+            else:
+                self.offset.setText(snapshot.high_level)
         self._update_dynamic_controls()
+        self._update_combined_voltage_usage()
 
     def _set_rigol_channel_output(self, channel: int, enabled: bool) -> None:
         self._output_states[channel] = enabled
@@ -2409,11 +3649,14 @@ class RigolPage(QWidget):
         self._refresh_live_value_controls()
 
     def _level_representation_changed(self, mode: str) -> None:
+        if self.waveform.currentText() == "DC":
+            self._update_dynamic_controls()
+            return
         high_low = mode == self.LEVEL_MODE_HIGH_LOW
         source = (self.vpp, self.offset) if high_low else (self.high_level, self.low_level)
         dest = (self.high_level, self.low_level) if high_low else (self.vpp, self.offset)
         draft = any(editor.is_draft for editor in source)
-        if self.waveform.currentText() == "DC" or high_low:
+        if high_low:
             converted = self._sync_levels_from_vpp_offset()
         else:
             converted = self._sync_vpp_offset_from_levels()
@@ -2422,7 +3665,7 @@ class RigolPage(QWidget):
             with QSignalBlocker(self.level_mode):
                 self.level_mode.setCurrentText(previous)
             self.banner.show_message("Complete the voltage values before changing their representation.", severity="warning")
-        elif self.waveform.currentText() != "DC":
+        else:
             for editor in source:
                 editor.is_draft = False
             for editor in dest:
@@ -2441,6 +3684,42 @@ class RigolPage(QWidget):
                 self.time_mode.setCurrentText("Frequency" if to_period else "Period")
             self.banner.show_message("Enter a positive time value before changing its representation.", severity="warning")
         self._update_dynamic_controls()
+
+    def _waveform_changed(self, new_waveform: str) -> None:
+        previous_waveform = self._visible_form_waveform
+        channel = self._visible_form_channel
+        if previous_waveform != new_waveform and not self._switching_mode:
+            self._stop_live_arrow_repeats()
+            self._switching_mode = True
+            try:
+                was_dc = previous_waveform.upper() == "DC"
+                now_dc = new_waveform.upper() == "DC"
+                if was_dc and not now_dc:
+                    self._capture_dc_state(channel)
+                    self._restore_ac_state(channel)
+                elif not was_dc and now_dc:
+                    self._capture_ac_state(channel, waveform=previous_waveform)
+                    self._restore_dc_state(channel)
+                else:
+                    # AC -> AC (e.g. SIN <-> SQU <-> RAMP <-> PULS <-> NOIS <-> USER):
+                    # keep all shared AC carrier settings; NOIS retains hidden frequency/phase.
+                    self._capture_ac_state(channel, waveform=previous_waveform)
+                    if (
+                        previous_waveform.upper() == "NOIS"
+                        and new_waveform.upper() != "NOIS"
+                    ):
+                        ac = self._channel_ac_states[channel]
+                        with QSignalBlocker(self.time_mode):
+                            self.time_mode.setCurrentText(ac.time_mode)
+                        self._restore_editor_state(self.frequency, ac.frequency)
+                        self._restore_editor_state(self.period, ac.period)
+                        self.phase.setText(ac.phase_deg)
+            finally:
+                self._switching_mode = False
+        self._visible_form_waveform = new_waveform
+        self._update_dynamic_controls()
+        self._update_combined_voltage_usage()
+        self._refresh_live_value_controls()
 
     def _update_dynamic_controls(self, *_args: object) -> None:
         waveform = self.waveform.currentText()
@@ -2526,23 +3805,193 @@ class RigolPage(QWidget):
                 active.append(name)
         return tuple(active)
 
+    def set_calculator_load_model(self, active_model: ActiveMtjLoadModel | None) -> None:
+        """Apply the active read-only MTJ model synced from Load Calculator (zero hardware writes)."""
+        visible_ch = int(self.channel.currentText())
+        if active_model is None:
+            self._calculator_load_models.pop(visible_ch, None)
+            self._syncing_from_calculator = True
+            try:
+                self.sample_load_estimate.set_linked_model(None)
+                self._update_sample_load_estimate()
+            finally:
+                self._syncing_from_calculator = False
+            return
+
+        target_ch = active_model.channel
+        self._calculator_load_models[target_ch] = active_model
+        if target_ch == visible_ch:
+            self._syncing_from_calculator = True
+            try:
+                self.sample_load_estimate.set_linked_model(active_model)
+                self._update_sample_load_estimate()
+            finally:
+                self._syncing_from_calculator = False
+        elif isinstance(active_model.model, ConstantResistanceModel):
+            cm = active_model.model
+            ch_defaults = self._channel_advanced_defaults.get(target_ch)
+            if ch_defaults is not None:
+                ch_defaults["estimate_resistance"] = format_quantity_auto(
+                    cm.resistance_ohm, DIMENSION_RESISTANCE, precision=4
+                )
+                if cm.has_band and cm.minimum_ohm is not None and cm.maximum_ohm is not None:
+                    ch_defaults["estimate_resistance_min"] = format_quantity_auto(
+                        cm.minimum_ohm, DIMENSION_RESISTANCE, precision=4
+                    )
+                    ch_defaults["estimate_resistance_max"] = format_quantity_auto(
+                        cm.maximum_ohm, DIMENSION_RESISTANCE, precision=4
+                    )
+                else:
+                    ch_defaults["estimate_resistance_min"] = ""
+                    ch_defaults["estimate_resistance_max"] = ""
+
+    def _unlink_calculator_curve(self) -> None:
+        """Detach active channel from a linked Load Calculator curve so manual R can be typed."""
+        channel = int(self.channel.currentText())
+        linked = self._calculator_load_models.get(channel)
+        if linked is not None and linked.is_measured_curve:
+            # Preserve MTJ bounds if user wants manual R with same bounds, or clear curve model.
+            self._calculator_load_models.pop(channel, None)
+        self._syncing_from_calculator = True
+        try:
+            self.sample_load_estimate.set_linked_model(None)
+            self._update_sample_load_estimate()
+        finally:
+            self._syncing_from_calculator = False
+
+    def _quick_resistance_changed(self, text: str) -> None:
+        # Read-only advisory sync: updating resistance never writes to hardware.
+        if self.sample_load_estimate.resistance.text() != text:
+            self.sample_load_estimate.resistance.setText(text)
+
+    def _active_channel_voltage_limit_v(self) -> float | None:
+        try:
+            channel_key = self.channel.currentText()
+            limit_text = self._station_settings.rigol.safety.channels[
+                channel_key
+            ].lab_limits.combined_voltage_limit
+            return parse_quantity(limit_text, DIMENSION_VOLTAGE).si_value
+        except (KeyError, ValueError, SafetyViolation):
+            return None
+
     def _update_sample_load_estimate(self, *_args: object) -> None:
         # Advisory form preview only: never submits a command or widens a limit.
-        if self.output_mode.currentText() != "NORM" or self.active_advanced_modes_for(
-            int(self.channel.currentText())
-        ):
-            self.sample_load_estimate.clear(
-                "Estimate unavailable with modulation, sweep, burst or gated output enabled."
+        channel = int(self.channel.currentText())
+        linked = self._calculator_load_models.get(channel)
+        is_linked_curve = linked is not None and linked.is_measured_curve
+        mtj_min_bound = linked.mtj_min_v if linked is not None else None
+        mtj_max_bound = linked.mtj_max_v if linked is not None else None
+        model_label = linked.label if is_linked_curve and linked is not None else None
+
+        meters = getattr(self, "voltage_meters", None)
+        if meters is not None:
+            meters.set_linked_curve_label(model_label)
+            if not is_linked_curve:
+                meters.set_quick_resistance_text(self.sample_load_estimate.resistance.text())
+
+        output_load = self.load.text().strip()
+        waveform = self.waveform.currentText()
+        limit_v = self._active_channel_voltage_limit_v()
+
+        if not self._syncing_from_calculator and not is_linked_curve:
+            sig = (
+                self.sample_load_estimate.resistance.text().strip(),
+                self.sample_load_estimate.minimum.text().strip(),
+                self.sample_load_estimate.maximum.text().strip(),
             )
+            if sig != self._last_manual_r_signature.get(channel):
+                self._last_manual_r_signature[channel] = sig
+                self.manual_resistance_changed.emit(channel, sig[0], sig[1], sig[2])
+
+        if self.output_mode.currentText() != "NORM" or self.active_advanced_modes_for(channel):
+            reason = "Estimate unavailable with modulation, sweep, burst or gated output enabled."
+            self.sample_load_estimate.clear(reason)
+            if meters is not None:
+                try:
+                    high, low = self._effective_levels()
+                except (ValueError, SafetyViolation):
+                    meters.set_unavailable(
+                        reason,
+                        channel=channel,
+                        output_load=output_load,
+                        limit_v=limit_v,
+                        mtj_min_bound_v=mtj_min_bound,
+                        mtj_max_bound_v=mtj_max_bound,
+                    )
+                else:
+                    meters.update_reading(
+                        channel=channel,
+                        waveform=waveform,
+                        output_load=output_load,
+                        rigol_low_v=low,
+                        rigol_high_v=high,
+                        mtj_low_v=None,
+                        mtj_high_v=None,
+                        limit_v=limit_v,
+                        mtj_min_bound_v=mtj_min_bound,
+                        mtj_max_bound_v=mtj_max_bound,
+                        mtj_standby_reason=reason,
+                    )
             return
         try:
             high, low = self._effective_levels()
             self.sample_load_estimate.update_estimate(
-                high_v=high, low_v=low, output_load=self.load.text().strip(),
-                waveform=self.waveform.currentText(),
+                high_v=high, low_v=low, output_load=output_load,
+                waveform=waveform,
             )
         except (ValueError, SafetyViolation) as exc:
-            self.sample_load_estimate.clear(f"Estimate unavailable: {exc}")
+            reason = f"Estimate unavailable: {exc}"
+            self.sample_load_estimate.clear(reason)
+            if meters is not None:
+                meters.set_unavailable(
+                    reason,
+                    channel=channel,
+                    output_load=output_load,
+                    limit_v=limit_v,
+                    mtj_min_bound_v=mtj_min_bound,
+                    mtj_max_bound_v=mtj_max_bound,
+                )
+            return
+
+        if meters is None:
+            return
+        estimate = self.sample_load_estimate.estimate
+        resistance_ohm = self.sample_load_estimate.measured_resistance_ohm
+        if estimate is None:
+            meters.update_reading(
+                channel=channel,
+                waveform=waveform,
+                output_load=output_load,
+                rigol_low_v=low,
+                rigol_high_v=high,
+                mtj_low_v=None,
+                mtj_high_v=None,
+                limit_v=limit_v,
+                mtj_min_bound_v=mtj_min_bound,
+                mtj_max_bound_v=mtj_max_bound,
+                mtj_standby_reason=self.sample_load_estimate.status.text(),
+            )
+            return
+        has_band = self.sample_load_estimate.has_resistance_range
+        meters.update_reading(
+            channel=channel,
+            waveform=waveform,
+            output_load=output_load,
+            rigol_low_v=low,
+            rigol_high_v=high,
+            mtj_low_v=estimate.nominal.voltage_min_v,
+            mtj_high_v=estimate.nominal.voltage_max_v,
+            mtj_band_low_v=estimate.resistance_range.voltage_min_v if has_band else None,
+            mtj_band_high_v=estimate.resistance_range.voltage_max_v if has_band else None,
+            current_min_a=estimate.nominal.current_min_a,
+            current_max_a=estimate.nominal.current_max_a,
+            resistance_ohm=resistance_ohm,
+            limit_v=limit_v,
+            mtj_min_bound_v=mtj_min_bound,
+            mtj_max_bound_v=mtj_max_bound,
+            extrapolated=self.sample_load_estimate.last_extrapolated,
+            model_label=model_label,
+        )
 
     def _update_preview(self, *_args: object) -> None:
         self._update_sample_load_estimate()
@@ -2699,14 +4148,20 @@ class RigolPage(QWidget):
         self.modulation_form = form
         self.mod_type.currentTextChanged.connect(self._update_modulation_parameter_ui)
         self.mod_source.currentTextChanged.connect(
-            lambda _value: self._update_modulation_parameter_ui(self.mod_type.currentText())
+            lambda _value: self._update_modulation_parameter_ui(
+                self.mod_type.currentText(), preserve_current=True
+            )
         )
-        self._update_modulation_parameter_ui(self.mod_type.currentText())
+        self._update_modulation_parameter_ui(
+            self.mod_type.currentText(), preserve_current=True
+        )
         apply.clicked.connect(self.configure_modulation)
         self._set_help(apply, "Apply modulation", "Validates and applies modulation settings while the physical output remains OFF.")
         return self._scroll_widget(tab)
 
-    def _update_modulation_parameter_ui(self, kind: str) -> None:
+    def _update_modulation_parameter_ui(
+        self, kind: str, *, preserve_current: bool = False
+    ) -> None:
         labels = {
             "AM": "Depth [%]",
             "FM": "Frequency deviation",
@@ -2725,11 +4180,21 @@ class RigolPage(QWidget):
             "PSK": "180",
             "PWM": "10",
         }
+        channel = getattr(self, "_visible_form_channel", 1)
+        previous_kind = getattr(self, "_visible_mod_type", kind)
+        if not preserve_current and previous_kind != kind:
+            self._channel_mod_parameters[(channel, previous_kind)] = (
+                self.mod_parameter.text().strip()
+            )
+        self._visible_mod_type = kind
         label = self.modulation_form.labelForField(self.mod_parameter)
         if label is not None:
             label.setText(labels.get(kind, "Parameter"))
-        if not self.mod_parameter.hasFocus():
-            self.mod_parameter.setText(defaults.get(kind, "0"))
+        if not preserve_current and not self.mod_parameter.hasFocus():
+            remembered = self._channel_mod_parameters.get((channel, kind))
+            self.mod_parameter.setText(
+                remembered if remembered is not None else defaults.get(kind, "0")
+            )
         internal = self.mod_source.currentText() == "INT"
         self.mod_rate.setEnabled(internal)
         self.mod_shape.setEnabled(internal and kind in {"AM", "FM", "PM", "PWM"})
@@ -3287,6 +4752,10 @@ class RigolPage(QWidget):
             self._set_rigol_channel_output(channel, False)
             for mode in ("modulation", "sweep", "burst"):
                 self._confirmed_advanced_states[channel][mode] = False
+                self._confirmed_advanced_recorded_at.pop((channel, mode), None)
+            self._confirmed_modulation_configs[channel] = None
+            self._confirmed_sweep_configs[channel] = None
+            self._confirmed_burst_configs[channel] = None
             self._refresh_confirmed_advanced_controls()
             if self._pending_output_matches(request, stage="configure"):
                 self.status.emit(
@@ -3315,6 +4784,16 @@ class RigolPage(QWidget):
                 if request is not None and request.channel in (1, 2)
                 else int(self.channel.currentText())
             )
+            output_cfg = (
+                request.payload
+                if request is not None and isinstance(request.payload, RigolOutputConfig)
+                else (result if isinstance(result, RigolOutputConfig) else None)
+            )
+            if output_cfg is not None:
+                self._confirmed_output_configs[output_cfg.channel] = output_cfg
+                self._confirmed_output_recorded_at[output_cfg.channel] = datetime.now(
+                    UTC
+                )
             self._set_rigol_channel_output(channel, False)
             if self._pending_output_matches(request, stage="configure_output"):
                 self.status.emit(
@@ -3356,6 +4835,7 @@ class RigolPage(QWidget):
             self.status.emit("Rigol frequency counter settings verified")
         elif operation == "read_counter" and isinstance(result, RigolCounterReading):
             self._last_counter_reading = result
+            self._last_counter_recorded_at = datetime.now(UTC)
             self.counter_readout.setText(
                 f"Frequency {format_quantity_auto(result.frequency_hz, DIMENSION_FREQUENCY)} · "
                 f"Period {format_quantity_auto(result.period_s, DIMENSION_TIME)} · "

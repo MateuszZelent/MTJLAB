@@ -24,8 +24,13 @@ from qfluentwidgets import (
     StrongBodyLabel,
 )
 
+from app.domain.quantities import DIMENSION_FREQUENCY, format_quantity_auto
 from app.storage import RunDetail, ThatecRun
 from app.storage.pythat_reader import PyThatRunData
+from app.storage.spectrogram_session_store import (
+    LoadedContinuousSpectrogramLog,
+    LoadedQuickSave,
+)
 from app.ui.widgets.fluent_code_viewer import FluentCodeViewer
 
 
@@ -139,13 +144,15 @@ class MetadataPanel(QWidget):
         kpi_layout = QHBoxLayout(self.kpi_strip)
         kpi_layout.setContentsMargins(0, 0, 0, 0)
         kpi_layout.setSpacing(8)
+        self._default_kpi_headings: dict[str, str] = {
+            "points": "Checkpoints / Spectra",
+            "status": "Run Status & Mode",
+            "instruments": "Instruments",
+            "provenance": "Provenance & PyThat",
+        }
+        self._kpi_headings: dict[str, CaptionLabel] = {}
         self._kpi_cards: dict[str, tuple[StrongBodyLabel, CaptionLabel]] = {}
-        for key, title in (
-            ("points", "Checkpoints / Spectra"),
-            ("status", "Run Status & Mode"),
-            ("instruments", "Instruments"),
-            ("provenance", "Provenance & PyThat"),
-        ):
+        for key, title in self._default_kpi_headings.items():
             tile = CardWidget(self.kpi_strip)
             tile.setObjectName("resultsKpiTile")
             tile_layout = QVBoxLayout(tile)
@@ -160,6 +167,7 @@ class MetadataPanel(QWidget):
             tile_layout.addWidget(value)
             tile_layout.addWidget(subtitle)
             kpi_layout.addWidget(tile, 1)
+            self._kpi_headings[key] = heading
             self._kpi_cards[key] = (value, subtitle)
         self.kpi_strip.hide()
         layout.addWidget(self.kpi_strip)
@@ -197,7 +205,11 @@ class MetadataPanel(QWidget):
         self.tabs.addTab(self.device_state, "Device state")
         layout.addWidget(self.tabs, 1)
 
-    def _set_kpi(self, key: str, value: str, subtitle: str) -> None:
+    def _set_kpi(self, key: str, value: str, subtitle: str, *, heading: str | None = None) -> None:
+        if heading is not None:
+            self._kpi_headings[key].setText(heading)
+        else:
+            self._kpi_headings[key].setText(self._default_kpi_headings[key])
         val_lbl, sub_lbl = self._kpi_cards[key]
         val_lbl.setText(value)
         sub_lbl.setText(subtitle)
@@ -304,6 +316,202 @@ class MetadataPanel(QWidget):
                                    json.dumps(metadata, ensure_ascii=False, indent=2))
         self.recipe_snapshot.clear()
         self.settings_snapshot.clear()
+
+    def show_spectrogram_session(
+        self,
+        loaded: LoadedQuickSave | LoadedContinuousSpectrogramLog,
+    ) -> None:
+        """Populate Overview KPIs, YAML/JSON snapshots, and disable PyThat for spectrogram sessions."""
+        is_quicksave = isinstance(loaded, LoadedQuickSave)
+        capture = loaded.capture
+        frame_count = capture.frame_count if capture is not None else 0
+        point_count = capture.point_count if capture is not None else 0
+        duration_s = capture.duration_s if capture is not None else 0.0
+
+        if is_quicksave:
+            station = loaded.station
+            is_sim = bool(station.simulation)
+            raw_status = (loaded.status or "completed").strip().lower()
+            status_display = raw_status.capitalize()
+            if loaded.window_seconds is not None:
+                duration_sub = f"{duration_s:.1f} s span · {loaded.window_seconds:.0f} s window"
+            else:
+                duration_sub = f"{duration_s:.1f} s span · QuickSave"
+        else:
+            station = (
+                loaded.frame_snapshots[0]
+                if loaded.frame_snapshots
+                else (loaded.final_snapshot or loaded.initial_snapshot)
+            )
+            is_sim = bool(loaded.simulation or station.simulation)
+            if not loaded.cleanly_closed or loaded.running or loaded.status == "running":
+                status_display = "Interrupted"
+            else:
+                status_display = (loaded.status or "completed").strip().capitalize()
+            closed_note = "cleanly closed" if loaded.cleanly_closed else "unclosed / partial"
+            duration_sub = f"{duration_s:.1f} s · {loaded.acquisition_mode} ({closed_note})"
+
+        if capture is not None and point_count >= 2:
+            f_start_txt = format_quantity_auto(
+                float(capture.frequencies_hz[0]), DIMENSION_FREQUENCY, precision=4
+            )
+            f_stop_txt = format_quantity_auto(
+                float(capture.frequencies_hz[-1]), DIMENSION_FREQUENCY, precision=4
+            )
+            freq_sub = f"{f_start_txt} – {f_stop_txt}"
+        else:
+            freq_sub = "No spectrogram frames committed"
+
+        connected_devices = [
+            dev for dev in station.devices if dev.connection_state.lower() != "disconnected"
+        ]
+        all_numeric = station.all_numeric_values()
+        dev_names = ", ".join(dev.device_id for dev in connected_devices[:3])
+        if len(connected_devices) > 3:
+            dev_names += f" +{len(connected_devices) - 3}"
+        param_sub = f"{len(all_numeric)} param(s)" + (f" · {dev_names}" if dev_names else "")
+
+        self._set_kpi(
+            "points",
+            f"{frame_count:,} fr × {point_count:,} pts",
+            freq_sub,
+            heading="Frames & Frequency Points",
+        )
+        self._set_kpi(
+            "status",
+            status_display,
+            duration_sub,
+            heading="Status & Duration",
+        )
+        self._set_kpi(
+            "instruments",
+            f"{len(connected_devices)} / {len(station.devices)} connected"
+            if station.devices
+            else "No devices recorded",
+            param_sub,
+            heading="Connected Devices",
+        )
+        self._set_kpi(
+            "provenance",
+            loaded.schema,
+            f"{'Simulated' if is_sim else 'Hardware'} · v{loaded.schema_version}",
+            heading="Schema",
+        )
+        self.kpi_strip.show()
+
+        lines: list[str] = [
+            "# --- Spectrogram Session Summary ---",
+            f"file: {loaded.path}",
+            f"schema: {loaded.schema}",
+            f"schema_version: {loaded.schema_version}",
+            f"kind: {'quicksave' if is_quicksave else 'continuous'}",
+            f"status: {status_display.lower()}",
+            f"created_at_utc: {loaded.created_at_utc.isoformat()}",
+        ]
+        if is_quicksave:
+            lines.extend(
+                (
+                    f"source_window: {loaded.source_window}",
+                    f"spectrogram_source: {loaded.spectrogram_source}",
+                    f"window_seconds: {loaded.window_seconds if loaded.window_seconds is not None else 'null'}",
+                    f"swap_axes: {str(loaded.swap_axes).lower()}",
+                    f"has_current_trace: {str(loaded.current_trace is not None).lower()}",
+                    f"has_saved_display: {str(loaded.saved_display is not None).lower()}",
+                )
+            )
+        else:
+            lines.extend(
+                (
+                    f"closed_at_utc: {loaded.closed_at_utc.isoformat() if loaded.closed_at_utc else 'null'}",
+                    f"cleanly_closed: {str(loaded.cleanly_closed).lower()}",
+                    f"running: {str(loaded.running).lower()}",
+                    f"committed_frame_count: {loaded.committed_frame_count}",
+                    f"source_label: {loaded.source_label}",
+                    f"acquisition_mode: {loaded.acquisition_mode}",
+                )
+            )
+        lines.extend(
+            (
+                f"frame_count: {frame_count}",
+                f"point_count: {point_count}",
+                f"duration_s: {duration_s:.6g}",
+                f"frequency_range: {freq_sub}",
+                f"reference_mode: {loaded.reference_mode}",
+                f"has_reference: {str(loaded.reference is not None).lower()}",
+                f"simulation: {str(is_sim).lower()}",
+            )
+        )
+        lines.extend(
+            (
+                "",
+                "# --- Operator Context ---",
+                "operator_context:",
+                _format_json(dict(station.operator_context)),
+                "",
+                "# --- Sample Target ---",
+                "sample_target:",
+                _format_json(dict(station.sample_target)),
+            )
+        )
+        if capture is not None and capture.metadata:
+            lines.extend(
+                (
+                    "",
+                    "# --- Capture Metadata ---",
+                    "capture_metadata:",
+                    _format_json(dict(capture.metadata)),
+                )
+            )
+        lines.extend(("", f"# --- Connected Devices ({len(station.devices)}) & Parameters ({len(all_numeric)}) ---"))
+        for dev in station.devices:
+            lines.append(f"- device_id: {dev.device_id}")
+            lines.append(f"  label: {dev.device_label}")
+            lines.append(f"  connection_state: {dev.connection_state}")
+            if dev.idn:
+                lines.append(f"  idn: {dev.idn}")
+            if dev.numeric_values:
+                lines.append("  parameters:")
+                for item in dev.numeric_values:
+                    lines.append(
+                        f"    {item.key}: {item.display_value}  # {item.label} ({item.value_si:.9g} {item.unit}; {item.source})"
+                    )
+            if dev.attributes:
+                lines.append("  attributes:")
+                for attr_k, attr_v in sorted(dev.attributes.items()):
+                    val_str = list(attr_v) if isinstance(attr_v, tuple) else attr_v
+                    lines.append(f"    {attr_k}: {json.dumps(val_str, ensure_ascii=False)}")
+
+        if not is_quicksave:
+            if loaded.parameter_series:
+                lines.extend(("", f"# --- Synchronized Parameter Series ({len(loaded.parameter_series)}) ---"))
+                for key, series in sorted(loaded.parameter_series.items()):
+                    lines.append(f"  - {key}: {series.label} ({series.unit}, {series.values_si.size} frames)")
+            if loaded.events:
+                lines.extend(("", f"# --- Recording Events ({len(loaded.events)}) ---"))
+                for event in loaded.events[-20:]:
+                    ts = event.get("timestamp_utc", "")
+                    sev = event.get("severity", "info")
+                    name = event.get("name", "")
+                    lines.append(f"  - [{ts}] ({sev}) {name}")
+
+        self.metadata.setPlainText("\n".join(lines))
+        self.recipe_snapshot.setPlainText(
+            "# Not applicable\n"
+            "note: Spectrogram sessions are captured directly from the Anritsu workflow without a THATEC sweep recipe.\n"
+        )
+        self.settings_snapshot.setPlainText(
+            loaded.settings_source
+            if loaded.settings_source and loaded.settings_source.strip()
+            else "# No station settings snapshot stored in this spectrogram session.\n"
+        )
+        self.show_device_state(station.to_dict())
+        self.pythat_button.setEnabled(False)
+        self.pythat_data.setPlainText(
+            "# PyThat inspection not applicable\n"
+            f"schema: {loaded.schema}\n"
+            "note: Spectrogram QuickSave and continuous spectrogram logs are Anritsu-specific HDF5 archives "
+            "rather than THATEC/PyThat sweeps.\n"
+        )
 
     def show_pythat(self, data: PyThatRunData | None) -> None:
         """Populate the PyThat tab."""

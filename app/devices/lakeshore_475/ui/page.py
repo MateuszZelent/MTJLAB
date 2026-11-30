@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import pyqtgraph as pg
@@ -21,7 +21,7 @@ from app.devices.lakeshore_475.models import (
     GaussmeterSnapshot,
     MeasurementMode,
 )
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.manual_metadata import DeviceStateSnapshot, ManualMetadataValue
 from app.domain.quantities import (
     DIMENSION_FREQUENCY,
     DIMENSION_MAGNETIC_FIELD,
@@ -246,6 +246,7 @@ class LakeShore475Page(QWidget):
         self._in_flight = False
         self._history: deque[GaussmeterReading] = deque()
         self._metadata_reading: GaussmeterReading | None = None
+        self._device_state_value = "disconnected"
         self._plot_dirty = False
         self._window_filter_installed = False
         self._timer = QTimer(self)
@@ -695,6 +696,56 @@ class LakeShore475Page(QWidget):
         )
         return tuple(values)
 
+    def station_state_snapshot(
+        self,
+        *,
+        idn: str = "",
+        connection_state: str | None = None,
+    ) -> DeviceStateSnapshot:
+        """Return a non-blocking cached snapshot of Lake Shore 475 state without I/O."""
+
+        state = (
+            (connection_state or self._device_state_value or "disconnected")
+            .strip()
+            .lower()
+            .replace(" ", "_")
+        )
+        reading = self._metadata_reading
+        snap = reading.snapshot if reading is not None else None
+        reading_ts = (
+            reading.timestamp_utc.astimezone(UTC).isoformat()
+            if reading is not None and reading.timestamp_utc.tzinfo is not None
+            else None
+        )
+        attributes: dict[str, str | bool | int | float | None] = {
+            "mode": reading.mode.value if reading is not None else None,
+            "mode_code": snap.mode_code if snap is not None else None,
+            "unit": reading.unit.value if reading is not None else None,
+            "unit_code": snap.unit_code if snap is not None else None,
+            "range_code": snap.range_code if snap is not None else None,
+            "autorange_enabled": bool(snap.autorange_enabled) if snap is not None else None,
+            "probe_type_code": snap.probe_type_code if snap is not None else None,
+            "dc_resolution_code": (snap.dc_resolution_code or None) if snap is not None else None,
+            "rms_filter_mode_code": (
+                (snap.rms_filter_mode_code or None) if snap is not None else None
+            ),
+            "peak_mode_code": (snap.peak_mode_code or None) if snap is not None else None,
+            "peak_display_code": (snap.peak_display_code or None) if snap is not None else None,
+            "operation_status_code": snap.operation_status_code if snap is not None else None,
+            "operation_event_code": reading.operation_event_code if reading is not None else None,
+            "live_preview_active": bool(self.live.isChecked()),
+            "reading_timestamp_utc": reading_ts,
+        }
+        return DeviceStateSnapshot(
+            device_id="lakeshore_gaussmeter",
+            device_label="Lake Shore 475",
+            connection_state=state,
+            captured_at_utc=datetime.now(UTC),
+            idn=idn,
+            numeric_values=self.manual_metadata_values(),
+            attributes=attributes,
+        )
+
     def apply_execution_event(
         self,
         event_name: str,
@@ -798,6 +849,7 @@ class LakeShore475Page(QWidget):
             self.status.emit(f"Lake Shore read failed: {message}")
 
     def _state(self, state: str) -> None:
+        self._device_state_value = str(state).strip().lower()
         if state.lower() in {"disconnected", "fault", "unknown"}:
             self._metadata_reading = None
             self.field.setText("— T")

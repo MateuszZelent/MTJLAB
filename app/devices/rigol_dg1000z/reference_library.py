@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import math
+import os
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -30,9 +31,13 @@ from app.domain.quantities import (
     format_quantity_auto,
     parse_quantity,
 )
-from app.inventory.models import SampleRunRecord
+from app.inventory.models import ActiveSampleTarget, SampleRunRecord
 from app.inventory.store import InventoryStore
-from app.storage.hdf5_reader import Hdf5RunReader, StoredPoint
+from app.storage.hdf5_reader import Hdf5RunReader, RunSummary, StoredPoint
+
+_BUNDLE_DIR_RE = re.compile(
+    r"^([1-9][0-9]*)_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:_(.*))?$"
+)
 
 _CACHE_MAX_ENTRIES = 512
 
@@ -59,6 +64,23 @@ _UNIT_SCALE_BY_SUFFIX: dict[str, tuple[str, float]] = {
 
 _BRACKET_UNIT_RE = re.compile(r"[\[\(]\s*([^\]\)]+?)\s*[\]\)]\s*$")
 _MOKE_VOUT_KEY_RE = re.compile(r"^moke_box\.vout([0-7])\.voltage$")
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceSweepEntry:
+    """Lightweight metadata entry for one logical recorded sweep or characterization run."""
+
+    entry_id: str
+    source_path: Path
+    source_kind: str  # "hdf5" | "characterization_json" | "characterization_csv" | "sweep_csv"
+    display_title: str
+    sample_id: str
+    sample_name: str
+    coordinate_label: str
+    created_at_utc: str
+    status: str
+    point_count: int | None
+    run_record: SampleRunRecord | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,17 +693,78 @@ def _detect_mtj_channel(points: Sequence[StoredPoint]) -> str | None:
     return None
 
 
+def _read_hdf5_points_fast(
+    file_path: Path,
+    *,
+    is_cancelled: Callable[[], bool],
+) -> tuple[StoredPoint, ...]:
+    """Read committed HDF5 checkpoints with per-point cancellation and lazy detail JSON decoding."""
+    with Hdf5RunReader._open(file_path) as handle:
+        points_grp = handle.get("points")
+        if points_grp is None:
+            return ()
+        names = Hdf5RunReader._committed_point_names(handle)
+        if not names:
+            return ()
+        result: list[StoredPoint] = []
+        for idx, name in enumerate(names):
+            if is_cancelled():
+                raise InterruptedError("HDF5 sweep read cancelled.")
+            group = points_grp[name]
+            setpoints = Hdf5RunReader._dataset_json(group, "setpoints_json")
+            measurements = Hdf5RunReader._dataset_json(group, "measurements_json")
+            # Decode metadata_json / device_states_json on point 0 (for sense_mode & pre-loop
+            # safety_context) or whenever setpoints/measurements omit MOKE or Keithley B.
+            has_moke = (
+                "moke_box.vout0.voltage" in setpoints
+                or "moke_box.vout_voltage_v" in measurements
+                or any(_MOKE_VOUT_KEY_RE.match(k) for k in setpoints)
+            )
+            has_kb = (
+                "keithley.B.current" in setpoints
+                or "keithley.B.level" in setpoints
+                or "keithley.B.current_a" in measurements
+            )
+            need_details = idx == 0 or (not has_moke) or (not has_kb)
+            metadata = Hdf5RunReader._dataset_json(group, "metadata_json") if need_details else {}
+            device_states = (
+                Hdf5RunReader._dataset_json(group, "device_states_json") if need_details else {}
+            )
+            raw_status = group.attrs.get("status", "ok")
+            status = raw_status.decode("utf-8", errors="replace") if isinstance(raw_status, bytes) else str(raw_status)
+            raw_ts = group.attrs.get("timestamp_utc", "")
+            ts = raw_ts.decode("utf-8", errors="replace") if isinstance(raw_ts, bytes) else str(raw_ts)
+            result.append(
+                StoredPoint(
+                    index=int(name),
+                    timestamp_utc=ts,
+                    status=status,
+                    setpoints=setpoints if isinstance(setpoints, dict) else {},
+                    measurements=measurements if isinstance(measurements, dict) else {},
+                    metadata=metadata if isinstance(metadata, dict) else {},
+                    device_states=device_states if isinstance(device_states, dict) else {},
+                    has_spectrum=False,
+                    details_loaded=need_details,
+                    recorded_trace_name=None,
+                )
+            )
+        return tuple(result)
+
+
 def load_hdf5_reference_curves(
     path: str | Path,
     *,
     run_record: SampleRunRecord | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    compute_sha256: bool = True,
 ) -> tuple[ReferenceIVCurve, ...]:
     """Load Keithley MTJ I-V curves from an HDF5 sweep run, preserving contiguous magnetic visits."""
+    is_cancelled = cancelled or (lambda: False)
+    if is_cancelled():
+        raise InterruptedError("HDF5 sweep read cancelled.")
     file_path = Path(path).resolve()
     summary = Hdf5RunReader.summary(file_path)
-    # Use include_details=True so fixed pre-loop MOKE VOUT0, Keithley B, and sense_mode
-    # stored in metadata["safety_context"] / device_states are available on every checkpoint.
-    points = Hdf5RunReader.points(file_path, include_details=True)
+    points = _read_hdf5_points_fast(file_path, is_cancelled=is_cancelled)
     if len(points) < 2:
         return ()
 
@@ -804,7 +887,11 @@ def load_hdf5_reference_curves(
     else:
         base_title = file_path.stem
 
-    digest = (run_record.run_sha256 if run_record and run_record.run_sha256 else "") or _file_sha256(file_path)
+    if is_cancelled():
+        raise InterruptedError("HDF5 sweep read cancelled.")
+    digest = run_record.run_sha256 if (run_record and run_record.run_sha256) else (
+        _file_sha256(file_path) if compute_sha256 else ""
+    )
     created_at = (run_record.created_at_utc if run_record and run_record.created_at_utc else "") or (
         summary.created_at_utc or ""
     )
@@ -1046,3 +1133,301 @@ class ReferenceLibraryScanner:
 
         curves.sort(key=lambda c: (c.created_at_utc or "", c.title.casefold()), reverse=True)
         return LibraryScanResult(curves=tuple(curves), skipped_files=tuple(skipped))
+
+    def load_entry(
+        self,
+        entry: ReferenceSweepEntry,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[ReferenceIVCurve, ...]:
+        """Read and cache all (MOKE Box, Keithley B) curves inside ONE selected sweep entry."""
+        is_cancelled = cancelled or (lambda: False)
+        if is_cancelled():
+            raise InterruptedError("Sweep load cancelled.")
+        file_path = entry.source_path.expanduser().resolve()
+        stat = file_path.stat()
+        record = entry.run_record
+        record_tag = (
+            f"{record.sample_id}:{record.row}:{record.col}:{record.recipe_name}"
+            if record is not None
+            else ""
+        )
+        cache_key = (file_path, stat.st_mtime_ns, stat.st_size, record_tag)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+        if is_cancelled():
+            raise InterruptedError("Sweep load cancelled.")
+        if entry.source_kind == "hdf5":
+            loaded = load_hdf5_reference_curves(
+                file_path,
+                run_record=record,
+                cancelled=is_cancelled,
+                compute_sha256=False,
+            )
+        elif entry.source_kind == "characterization_json":
+            loaded = (load_characterization_json_curve(file_path, run_record=record),)
+        else:
+            loaded = load_csv_reference_curves(file_path)
+        if is_cancelled():
+            raise InterruptedError("Sweep load cancelled.")
+        self._cache_put(cache_key, loaded)
+        return loaded
+
+
+def _format_sweep_bundle_title(folder_name: str, recipe_name: str = "") -> str:
+    match = _BUNDLE_DIR_RE.match(folder_name)
+    if match:
+        number = int(match.group(1))
+        suffix = (match.group(8) or "").replace("_", " ").strip()
+        if recipe_name and recipe_name.strip():
+            return f"#{number} · {recipe_name.strip()}"
+        if suffix:
+            return f"#{number} · {suffix}"
+        year, month, day, hour, minute = match.group(2, 3, 4, 5, 6)
+        return f"#{number} · {year}-{month}-{day} {hour}:{minute}"
+    return recipe_name.strip() or folder_name
+
+
+def _infer_coordinate_from_path(path: Path) -> str:
+    parts = path.parts
+    for idx, part in enumerate(parts):
+        if part.casefold() == "devices" and idx + 1 < len(parts):
+            return parts[idx + 1]
+    for part in reversed(parts[:-1]):
+        if re.match(r"^R\d+:?C\d+$", part, re.IGNORECASE):
+            return part
+    return ""
+
+
+def _is_non_sweep_h5(path: Path) -> bool:
+    folded = {part.casefold() for part in path.parts}
+    return bool(folded & {"references", "postprocessing", "manual_spectra", "attachments"})
+
+
+_PRUNED_DISCOVERY_DIRS = frozenset(
+    {
+        "references",
+        "postprocessing",
+        "manual_spectra",
+        "attachments",
+        "__pycache__",
+        ".git",
+        ".venv",
+    }
+)
+
+
+def _entry_from_run_record(record: SampleRunRecord) -> ReferenceSweepEntry | None:
+    raw_path = record.run_path or record.csv_path
+    if not raw_path:
+        return None
+    resolved = Path(raw_path).expanduser().resolve()
+    if not resolved.is_file():
+        return None
+    suffix = resolved.suffix.lower()
+    if suffix in {".h5", ".hdf5"}:
+        if _is_non_sweep_h5(resolved) or resolved.name.casefold().startswith("manual_"):
+            return None
+        kind = "hdf5"
+        folder_name = resolved.parent.name if resolved.name == "data.h5" else resolved.stem
+        title = _format_sweep_bundle_title(folder_name, record.recipe_name)
+    elif resolved.name.lower() == "dataset.json":
+        kind = "characterization_json"
+        title = f"Char · {record.recipe_name or resolved.parent.name}"
+    elif suffix == ".csv":
+        kind = "characterization_csv" if resolved.name.lower() == "characterization.csv" else "sweep_csv"
+        title = record.recipe_name or (
+            f"Char · {resolved.parent.name}"
+            if kind == "characterization_csv"
+            else resolved.stem
+        )
+    else:
+        return None
+    coord = (
+        f"R{record.row}:C{record.col}"
+        if record.row and record.col
+        else (record.device_label or _infer_coordinate_from_path(resolved))
+    )
+    return ReferenceSweepEntry(
+        entry_id=f"{kind}:{resolved}",
+        source_path=resolved,
+        source_kind=kind,
+        display_title=title,
+        sample_id=record.sample_id,
+        sample_name=record.sample_name or record.sample_id,
+        coordinate_label=coord,
+        created_at_utc=record.created_at_utc or "",
+        status=record.status or "completed",
+        point_count=record.point_count if record.point_count > 0 else None,
+        run_record=record,
+    )
+
+
+def _entry_from_hdf5_summary(
+    summary: RunSummary,
+    record: SampleRunRecord | None = None,
+) -> ReferenceSweepEntry:
+    resolved = summary.path.resolve()
+    folder_name = resolved.parent.name if resolved.name == "data.h5" else resolved.stem
+    recipe_name = record.recipe_name if record is not None else ""
+    title = _format_sweep_bundle_title(folder_name, recipe_name)
+    sample_id = (record.sample_id if record else "") or (summary.sample_id or "")
+    sample_name = (record.sample_name if record else "") or (summary.sample_name or sample_id)
+    if record and record.row and record.col:
+        coord = f"R{record.row}:C{record.col}"
+    elif summary.sample_row and summary.sample_col:
+        coord = f"R{summary.sample_row}:C{summary.sample_col}"
+    elif summary.sample_coordinate_label:
+        coord = summary.sample_coordinate_label
+    else:
+        coord = _infer_coordinate_from_path(resolved)
+    return ReferenceSweepEntry(
+        entry_id=f"hdf5:{resolved}",
+        source_path=resolved,
+        source_kind="hdf5",
+        display_title=title,
+        sample_id=sample_id,
+        sample_name=sample_name,
+        coordinate_label=coord,
+        created_at_utc=(record.created_at_utc if record and record.created_at_utc else "")
+        or (summary.created_at_utc or ""),
+        status=(record.status if record and record.status else "") or (summary.status or ""),
+        point_count=summary.point_count or (record.point_count if record else None),
+        run_record=record,
+    )
+
+
+def discover_reference_sweeps(
+    *,
+    roots: Sequence[str | Path] = (),
+    inventory_store: InventoryStore | None = None,
+    target: ActiveSampleTarget | None = None,
+    scope: str = "active_dut",  # "active_dut" | "sample" | "all" | "folder"
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[ReferenceSweepEntry, ...]:
+    """Fast metadata-only discovery of logical sweeps and characterizations (no raw junk files).
+
+    Never parses HDF5 checkpoint arrays or computes SHA-256 digests; only lists
+    selectable runs so the operator picks ONE sweep and PyLab loads only that sweep.
+    """
+    is_cancelled = cancelled or (lambda: False)
+    records_by_path: dict[Path, SampleRunRecord] = {}
+    entries_by_path: OrderedDict[Path, ReferenceSweepEntry] = OrderedDict()
+
+    if inventory_store is not None and scope != "folder":
+        runs: list[SampleRunRecord] = []
+        if scope == "active_dut" and target is not None and target.is_active and target.sample_id:
+            if target.row and target.col:
+                runs.extend(
+                    inventory_store.list_runs_for_cell(target.sample_id, target.row, target.col)
+                )
+            else:
+                runs.extend(inventory_store.list_runs_for_sample(target.sample_id))
+        elif scope == "sample" and target is not None and target.is_active and target.sample_id:
+            runs.extend(inventory_store.list_runs_for_sample(target.sample_id))
+        elif scope == "all":
+            for sample in inventory_store.list_samples():
+                if is_cancelled():
+                    raise InterruptedError("Sweep discovery cancelled.")
+                runs.extend(inventory_store.list_runs_for_sample(sample.sample_id))
+
+        for record in runs:
+            if is_cancelled():
+                raise InterruptedError("Sweep discovery cancelled.")
+            entry = _entry_from_run_record(record)
+            if entry is not None:
+                records_by_path[entry.source_path] = record
+                entries_by_path.setdefault(entry.source_path, entry)
+
+    for raw_root in roots:
+        if not raw_root:
+            continue
+        root = Path(raw_root).expanduser().resolve()
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if is_cancelled():
+                raise InterruptedError("Sweep discovery cancelled.")
+            dirnames[:] = [
+                d for d in dirnames if d.casefold() not in _PRUNED_DISCOVERY_DIRS
+            ]
+            current_dir = Path(dirpath)
+            files_lower = {name.casefold(): name for name in filenames}
+
+            # 1. Run bundle containing data.h5 -> one logical sweep, skip recursing into companions.
+            if "data.h5" in files_lower:
+                resolved = (current_dir / files_lower["data.h5"]).resolve()
+                dirnames.clear()
+                if resolved in entries_by_path:
+                    continue
+                record = records_by_path.get(resolved)
+                try:
+                    summary = Hdf5RunReader.summary(resolved)
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    continue
+                entries_by_path[resolved] = _entry_from_hdf5_summary(summary, record=record)
+                continue
+
+            # 2. Keithley characterization bundle (dataset.json or characterization.csv) -> one entry.
+            if "dataset.json" in files_lower:
+                resolved = (current_dir / files_lower["dataset.json"]).resolve()
+                dirnames.clear()
+                if resolved not in entries_by_path:
+                    entries_by_path[resolved] = ReferenceSweepEntry(
+                        entry_id=f"characterization_json:{resolved}",
+                        source_path=resolved,
+                        source_kind="characterization_json",
+                        display_title=f"Char · {current_dir.name}",
+                        sample_id="",
+                        sample_name="",
+                        coordinate_label=_infer_coordinate_from_path(resolved),
+                        created_at_utc=Hdf5RunReader._extract_timestamp(resolved, None) or "",
+                        status="characterization",
+                        point_count=None,
+                        run_record=records_by_path.get(resolved),
+                    )
+                continue
+
+            if "characterization.csv" in files_lower:
+                resolved = (current_dir / files_lower["characterization.csv"]).resolve()
+                dirnames.clear()
+                if resolved not in entries_by_path:
+                    entries_by_path[resolved] = ReferenceSweepEntry(
+                        entry_id=f"characterization_csv:{resolved}",
+                        source_path=resolved,
+                        source_kind="characterization_csv",
+                        display_title=f"Char · {current_dir.name}",
+                        sample_id="",
+                        sample_name="",
+                        coordinate_label=_infer_coordinate_from_path(resolved),
+                        created_at_utc=Hdf5RunReader._extract_timestamp(resolved, None) or "",
+                        status="characterization",
+                        point_count=None,
+                        run_record=records_by_path.get(resolved),
+                    )
+                continue
+
+            # 3. Standalone .h5 / .hdf5 runs (ignoring manual spectrum-only archives)
+            for fname in filenames:
+                low_name = fname.casefold()
+                if not low_name.endswith((".h5", ".hdf5")):
+                    continue
+                if low_name.startswith("manual_"):
+                    continue
+                resolved = (current_dir / fname).resolve()
+                if resolved in entries_by_path or _is_non_sweep_h5(resolved):
+                    continue
+                record = records_by_path.get(resolved)
+                try:
+                    summary = Hdf5RunReader.summary(resolved)
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    continue
+                entries_by_path[resolved] = _entry_from_hdf5_summary(summary, record=record)
+
+    result = list(entries_by_path.values())
+    result.sort(
+        key=lambda item: (item.created_at_utc or "", item.display_title.casefold()),
+        reverse=True,
+    )
+    return tuple(result)

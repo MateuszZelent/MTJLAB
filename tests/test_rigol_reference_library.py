@@ -19,11 +19,12 @@ from app.devices.keithley_2600.characterization.models import (
 from app.devices.rigol_dg1000z.reference_library import (
     ReferenceFilter,
     ReferenceLibraryScanner,
+    discover_reference_sweeps,
     filter_reference_curves,
     load_csv_reference_curves,
     load_hdf5_reference_curves,
 )
-from app.inventory.models import Sample, SampleRunRecord
+from app.inventory.models import ActiveSampleTarget, Sample, SampleRunRecord
 from app.inventory.store import InventoryStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -335,3 +336,51 @@ def test_load_hdf5_extracts_fixed_conditions_from_safety_context_and_splits_revi
     assert curves[2].resistance_stats.mean_ohm == pytest.approx(140.0)
     assert "Visit 1" in curves[0].title and "Visit 2" in curves[2].title
     assert curves[0].excluded_point_count == 2
+
+
+def test_discover_reference_sweeps_lists_logical_sweeps_only_and_loads_single_entry(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "W1" / "devices" / "R19C7" / "measurements" / "sweeps" / "2_20261125T100000Z_IV_Sweep"
+    h5_path = _write_synthetic_hdf5(
+        bundle / "data.h5",
+        slices=[
+            (0.054, -0.075, [(-2e-3, -220e-3, False), (2e-3, 220e-3, False)]),
+            (0.020, -0.010, [(-2e-3, -240e-3, False), (2e-3, 240e-3, False)]),
+        ],
+    )
+    # Companion/junk files inside the bundle MUST NEVER appear as separate sweep entries!
+    (bundle / "metadata.json").write_text("{}", encoding="utf-8")
+    (bundle / "events.jsonl").write_text("{}\n", encoding="utf-8")
+    (bundle / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (bundle / "references").mkdir(parents=True, exist_ok=True)
+    _write_synthetic_hdf5(
+        bundle / "references" / "ref0000.h5",
+        slices=[(0.0, 0.0, [(-1e-3, -100e-3, False), (1e-3, 100e-3, False)])],
+    )
+
+    # Also create a second cell sweep to verify scope isolation
+    other_cell = tmp_path / "W1" / "devices" / "R01C01" / "measurements" / "sweeps" / "1_20261007T090000Z_Old"
+    _write_synthetic_hdf5(
+        other_cell / "data.h5",
+        row="1",
+        col="1",
+        slices=[(-0.1, 0.0, [(0.0, 0.0, False), (1e-3, 700e-3, False)])],
+    )
+
+    dut_root = tmp_path / "W1" / "devices" / "R19C7"
+    target = ActiveSampleTarget(sample_id="S1", sample_name="W1", row="19", col="7")
+    dut_entries = discover_reference_sweeps(roots=(dut_root,), target=target, scope="active_dut")
+    assert len(dut_entries) == 1
+    entry = dut_entries[0]
+    assert entry.source_path == h5_path.resolve()
+    assert entry.display_title == "#2 · IV Sweep"
+    assert entry.coordinate_label in {"R19:C7", "R19C7"}
+
+    sample_entries = discover_reference_sweeps(roots=(tmp_path / "W1",), target=target, scope="sample")
+    assert len(sample_entries) == 2
+
+    scanner = ReferenceLibraryScanner()
+    curves = scanner.load_entry(entry)
+    assert len(curves) == 2
+    assert {round(c.keithley_b_setpoint_a or 0.0, 3) for c in curves} == {0.054, 0.020}

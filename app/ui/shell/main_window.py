@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
+from datetime import UTC, datetime
 import math
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,11 @@ from app.devices.keithley_2600.settings_defaults import (
 )
 from app.devices.simulators import simulated_station_settings
 from app.domain.errors import AuthorizationError, ConfigurationError, SafetyViolation
-from app.domain.manual_metadata import ManualMetadataValue
+from app.domain.manual_metadata import (
+    DeviceStateSnapshot,
+    ManualMetadataValue,
+    StationParameterSnapshot,
+)
 from app.domain.quantities import (
     DIMENSION_CURRENT,
     DIMENSION_FREQUENCY,
@@ -936,12 +941,18 @@ class MainWindow(FluentWindow):
         for heatmap in root.findChildren(HeatmapResultsTab):
             heatmap.apply_theme(theme)
         from app.devices.rigol_dg1000z.ui.calculator_page import RigolLoadCalculatorPage
+        from app.devices.rigol_dg1000z.ui.voltage_meters import RigolMtjVoltageMetersCard
         from app.ui.results.scalar_tab import ScalarResultsTab
+        from app.ui.results.spectrogram_session_tab import SpectrogramSessionTab
 
         for scalars in root.findChildren(ScalarResultsTab):
             scalars.apply_theme(theme)
+        for spec_tab in root.findChildren(SpectrogramSessionTab):
+            spec_tab.apply_theme(theme)
         for calc in root.findChildren(RigolLoadCalculatorPage):
             calc.apply_theme(theme)
+        for meters in root.findChildren(RigolMtjVoltageMetersCard):
+            meters.apply_theme(theme)
         if isinstance(root, RigolLoadCalculatorPage):
             root.apply_theme(theme)
 
@@ -1040,9 +1051,13 @@ class MainWindow(FluentWindow):
             )
             self.quick_control_coordinator.value_read.connect(page.quick_setpoint_value_read)
             page.quick_controls_requested.connect(self._show_quick_controls)
-            page.calculator_requested.connect(
-                lambda: self._navigate_to("rigol_calculator")
-            )
+            page.calculator_requested.connect(self._open_rigol_calculator_from_rigol_page)
+            page.manual_resistance_changed.connect(self._sync_rigol_manual_r_to_calculator)
+            calc_page = self._rigol_calculator_page
+            if calc_page is not None:
+                active_model = calc_page.current_active_load_model()
+                if active_model is not None:
+                    page.set_calculator_load_model(active_model)
             self._configure_limit_buttons_for("rigol", page)
             if "rigol" in self._last_device_capabilities:
                 page.set_capabilities(self._last_device_capabilities["rigol"])
@@ -1102,6 +1117,9 @@ class MainWindow(FluentWindow):
                 operator_context_provider=lambda: self._access.identity.as_context(),
                 simulation=self._simulation,
             )
+            station_snapshot_setter = getattr(page, "set_station_snapshot_provider", None)
+            if callable(station_snapshot_setter):
+                station_snapshot_setter(self._station_parameter_snapshot)
             page.set_manual_elab_context(
                 configuration_provider=lambda: self.elab_page.manual_upload_configuration(),
                 upload_callback=lambda *args, **kwargs: self.elab_page.queue_manual_upload(
@@ -1111,17 +1129,7 @@ class MainWindow(FluentWindow):
             page.quick_controls_requested.connect(self._show_quick_controls)
             page.settings_readback_requested.connect(self._save_anritsu_readback_defaults)
             target = self.inventory_store.get_active_target()
-            manual_directory = (
-                self.inventory_store.measurement_directory_for(
-                    target.sample_id,
-                    "single_measurements",
-                    "Anritsu_MS2830A",
-                    row=target.row,
-                    col=target.col,
-                )
-                if target.is_active
-                else None
-            )
+            manual_directory = self._manual_anritsu_directory_for_target(target)
             page.set_sample_measurement_context(manual_directory, target.as_dict())
             if self._saved_anritsu_splitter is not None:
                 page.workspace_splitter.restoreState(self._saved_anritsu_splitter)
@@ -1259,10 +1267,49 @@ class MainWindow(FluentWindow):
         page.set_sample_context(active_directory, catalogue_root, target=target)
         page.status.connect(self._log)
         page.rigol_voltage_limit_requested.connect(self._stage_rigol_voltage_limit_from_calculator)
+        page.active_load_model_changed.connect(self._sync_calculator_model_to_rigol)
         self._configure_rigol_calculator_limit_button(page)
         page.set_limit_staging_locked(self._execution_read_only_locked)
         self._rigol_calculator_page = page
+        active_model = page.current_active_load_model()
+        if active_model is not None:
+            self._sync_calculator_model_to_rigol(active_model)
         return page
+
+    def _open_rigol_calculator_from_rigol_page(self) -> None:
+        self._navigate_to("rigol_calculator")
+        calc_page = self._rigol_calculator_page
+        rigol_page = self._device_pages.get("rigol")
+        if calc_page is None or rigol_page is None:
+            return
+        try:
+            active_ch = int(rigol_page.channel.currentText())
+        except ValueError:
+            active_ch = 1
+        calc_page.set_reference_channel(active_ch)
+        calc_page.sync_fixed_r_from_rigol(
+            rigol_page.sample_load_estimate.resistance.text(),
+            rigol_page.sample_load_estimate.minimum.text(),
+            rigol_page.sample_load_estimate.maximum.text(),
+        )
+
+    def _sync_calculator_model_to_rigol(self, active_model: object) -> None:
+        rigol_page = self._device_pages.get("rigol")
+        if rigol_page is not None:
+            rigol_page.set_calculator_load_model(active_model)
+
+    def _sync_rigol_manual_r_to_calculator(
+        self, channel: int, r_text: str, r_min_text: str, r_max_text: str
+    ) -> None:
+        calc_page = self._rigol_calculator_page
+        if calc_page is None:
+            return
+        try:
+            calc_ch = int(calc_page.channel_combo.currentData() or 1)
+        except (TypeError, ValueError):
+            calc_ch = 1
+        if calc_ch == channel:
+            calc_page.sync_fixed_r_from_rigol(r_text, r_min_text, r_max_text)
 
     def _configure_rigol_calculator_limit_button(self, page: Any | None = None) -> None:
         calc_page = page if page is not None else self._rigol_calculator_page
@@ -2072,11 +2119,17 @@ class MainWindow(FluentWindow):
             for heatmap in top_level.findChildren(HeatmapResultsTab):
                 heatmap.apply_theme(theme)
             from app.devices.rigol_dg1000z.ui.calculator_page import RigolLoadCalculatorPage
+            from app.devices.rigol_dg1000z.ui.voltage_meters import RigolMtjVoltageMetersCard
             from app.ui.results.scalar_tab import ScalarResultsTab
+            from app.ui.results.spectrogram_session_tab import SpectrogramSessionTab
             for scalars in top_level.findChildren(ScalarResultsTab):
                 scalars.apply_theme(theme)
+            for spec_tab in top_level.findChildren(SpectrogramSessionTab):
+                spec_tab.apply_theme(theme)
             for calc in top_level.findChildren(RigolLoadCalculatorPage):
                 calc.apply_theme(theme)
+            for meters in top_level.findChildren(RigolMtjVoltageMetersCard):
+                meters.apply_theme(theme)
         if changed:
             self.theme_changed.emit(theme)
         self._configured_theme_mode = mode
@@ -2129,6 +2182,7 @@ class MainWindow(FluentWindow):
                 self._settings_page.accept_external_snapshot(self._settings, loaded.raw)
             else:
                 self._settings_page.reload()
+        self._bind_sweep_sample_target(self.inventory_store.get_active_target())
         self._log(f"Samples catalogue location saved: {resolved}")
 
     def _restore_workspace(self) -> None:
@@ -2292,6 +2346,123 @@ class MainWindow(FluentWindow):
         """Return identities already verified by manual station sessions."""
 
         return dict(self._manual_device_idn)
+
+    def _station_device_display_label(self, key: str) -> str:
+        fallback_labels = {
+            "anritsu": "Anritsu MS2830A",
+            "rigol": "Rigol DG1032Z",
+            "keithley": "Keithley 2600A",
+            "moke_box": "MOKE Box",
+            "lakeshore_gaussmeter": "Lake Shore 475",
+        }
+        try:
+            return str(self._composition.registry.get(key).display_name)
+        except (KeyError, AttributeError, RuntimeError, ValueError, TypeError):
+            return fallback_labels.get(key, key)
+
+    def _station_parameter_snapshot(self) -> StationParameterSnapshot:
+        """Aggregate non-blocking cached state across all five station devices."""
+
+        captured_at = datetime.now(UTC)
+        device_snapshots: list[DeviceStateSnapshot] = []
+        seen_numeric_keys: set[str] = set()
+
+        def dedupe_values(
+            values: tuple[ManualMetadataValue, ...],
+        ) -> tuple[ManualMetadataValue, ...]:
+            unique: list[ManualMetadataValue] = []
+            for item in values:
+                if item.key and item.key not in seen_numeric_keys:
+                    seen_numeric_keys.add(item.key)
+                    unique.append(item)
+            return tuple(unique)
+
+        for key in (
+            "anritsu",
+            "rigol",
+            "keithley",
+            "moke_box",
+            "lakeshore_gaussmeter",
+        ):
+            conn_state = (
+                str(self._device_states.get(key, "disconnected") or "disconnected")
+                .strip()
+                .lower()
+                .replace(" ", "_")
+            )
+            idn = str(self._manual_device_idn.get(key, "") or "")
+            label = self._station_device_display_label(key)
+            page = self._realized_device_pages.get(key)
+            if page is None:
+                device_snapshots.append(
+                    DeviceStateSnapshot(
+                        device_id=key,
+                        device_label=label,
+                        connection_state=conn_state,
+                        captured_at_utc=captured_at,
+                        idn=idn,
+                        numeric_values=(),
+                        attributes={"page_realized": False},
+                    )
+                )
+                continue
+
+            snapshot_fn = getattr(page, "station_state_snapshot", None)
+            if callable(snapshot_fn):
+                raw_snapshot = snapshot_fn()
+                if isinstance(raw_snapshot, DeviceStateSnapshot):
+                    effective_state = raw_snapshot.connection_state
+                    if effective_state == "disconnected" and conn_state != "disconnected":
+                        effective_state = conn_state
+                    merged_attrs = dict(raw_snapshot.attributes)
+                    merged_attrs.setdefault("page_realized", True)
+                    device_snapshots.append(
+                        replace(
+                            raw_snapshot,
+                            device_id=raw_snapshot.device_id or key,
+                            device_label=raw_snapshot.device_label or label,
+                            connection_state=effective_state,
+                            idn=raw_snapshot.idn or idn,
+                            numeric_values=dedupe_values(raw_snapshot.numeric_values),
+                            attributes=merged_attrs,
+                        )
+                    )
+                    continue
+
+            provider = getattr(page, "manual_metadata_values", None)
+            numeric_values = (
+                dedupe_values(tuple(provider())) if callable(provider) else ()
+            )
+            device_snapshots.append(
+                DeviceStateSnapshot(
+                    device_id=key,
+                    device_label=label,
+                    connection_state=conn_state,
+                    captured_at_utc=captured_at,
+                    idn=idn,
+                    numeric_values=numeric_values,
+                    attributes={"page_realized": True},
+                )
+            )
+
+        try:
+            target = self.inventory_store.get_active_target()
+            sample_target = target.as_dict() if target is not None else {}
+        except (AttributeError, OSError, RuntimeError, ValueError, TypeError):
+            sample_target = {}
+        try:
+            operator_context = self._access.identity.as_context()
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            operator_context = {}
+
+        return StationParameterSnapshot(
+            captured_at_utc=captured_at,
+            schema_version=1,
+            simulation=bool(self._simulation),
+            sample_target=sample_target,
+            operator_context=operator_context,
+            devices=tuple(device_snapshots),
+        )
 
     def _device_result(
         self, device: str, card: DeviceConnectionPanel, operation: str, result: object
@@ -3446,6 +3617,19 @@ class MainWindow(FluentWindow):
             )
         self._refresh_safety_strip()
 
+    def _manual_anritsu_directory_for_target(
+        self, target: ActiveSampleTarget
+    ) -> Path | None:
+        if not target.is_active:
+            return None
+        return self.inventory_store.measurement_directory_for(
+            target.sample_id,
+            "single_measurements",
+            "Anritsu_MS2830A",
+            row=target.row,
+            col=target.col,
+        )
+
     def _bind_sweep_sample_target(self, target: ActiveSampleTarget) -> None:
         recipe_page = MainWindow._peek_page(self, "recipe_page")
         if recipe_page is not None:
@@ -3459,17 +3643,7 @@ class MainWindow(FluentWindow):
             recipe_page.set_active_sample_target(target, output_directory=directory)
         anritsu_page = MainWindow._peek_page(self, "anritsu_page", "anritsu")
         if anritsu_page is not None:
-            manual_directory = (
-                self.inventory_store.measurement_directory_for(
-                    target.sample_id,
-                    "single_measurements",
-                    "Anritsu_MS2830A",
-                    row=target.row,
-                    col=target.col,
-                )
-                if target.is_active
-                else None
-            )
+            manual_directory = self._manual_anritsu_directory_for_target(target)
             anritsu_page.set_sample_measurement_context(manual_directory, target.as_dict())
         self._set_results_sample_context(target)
 
