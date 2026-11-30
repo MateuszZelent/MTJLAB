@@ -420,6 +420,11 @@ class RigolLoadCalculatorPage(QWidget):
         self._signal_mode = "dc"  # "dc" | "waveform"
         self._plot_view_mode = "transfer"  # "transfer" | "reference"
         self._syncing_levels = False
+        self._active_dc_direction = "setting"
+        self._dc_inputs_by_direction: dict[str, str] = {}
+        self._waveform_is_dc = False
+        self._dc_waveform_offset_text: str | None = None
+        self._ac_waveform_levels: tuple[str, ...] = ()
         self._user_edited_dc = False
         self._user_edited_waveform = False
         self._theme = "dark" if isDarkTheme() else "light"
@@ -1369,7 +1374,7 @@ class RigolLoadCalculatorPage(QWidget):
         self.channel_combo.currentIndexChanged.connect(self._recalculate)
         self.load_combo.currentIndexChanged.connect(self._on_load_combo_changed)
         self.dc_direction_combo.currentIndexChanged.connect(self._on_dc_direction_changed)
-        self.waveform_combo.currentIndexChanged.connect(self._update_waveform_controls_visibility)
+        self.waveform_combo.currentIndexChanged.connect(self._on_waveform_changed)
         self.level_entry_combo.currentIndexChanged.connect(self._update_waveform_controls_visibility)
         self.unity_line_check.toggled.connect(self._redraw_plots)
         self.fit_axes_button.clicked.connect(self._fit_active_plots)
@@ -1582,21 +1587,26 @@ class RigolLoadCalculatorPage(QWidget):
         self._recalculate()
 
     def _on_dc_direction_changed(self, *_args: object) -> None:
-        key = str(self.dc_direction_combo.currentData() or "setting")
-        if key == "current":
-            self.dc_value_edit.setPlaceholderText("e.g. 1 mA")
-            try:
-                parse_quantity(self.dc_value_edit.text(), DIMENSION_CURRENT)
-            except QuantityError:
-                with QSignalBlocker(self.dc_value_edit):
-                    self.dc_value_edit.setText("1 mA")
-        else:
-            self.dc_value_edit.setPlaceholderText("e.g. 100 mV")
-            try:
-                parse_quantity(self.dc_value_edit.text(), DIMENSION_VOLTAGE)
-            except QuantityError:
-                with QSignalBlocker(self.dc_value_edit):
-                    self.dc_value_edit.setText("100 mV")
+        direction = str(self.dc_direction_combo.currentData() or "setting")
+        if direction != self._active_dc_direction:
+            previous_text = self.dc_value_edit.text()
+            self._dc_inputs_by_direction[self._active_dc_direction] = previous_text
+            self._active_dc_direction = direction
+            if direction == "current":
+                dimension, default_text = DIMENSION_CURRENT, "1 mA"
+            else:
+                dimension, default_text = DIMENSION_VOLTAGE, "100 mV"
+            self.dc_value_edit.setPlaceholderText(f"e.g. {default_text}")
+            restored_text = self._dc_inputs_by_direction.get(direction)
+            if restored_text is None:
+                try:
+                    parse_quantity(previous_text, dimension)
+                except QuantityError:
+                    restored_text = default_text
+                else:
+                    restored_text = previous_text
+            with QSignalBlocker(self.dc_value_edit):
+                self.dc_value_edit.setText(restored_text)
         self._auto_fit_untouched_inputs_if_needed()
         self._recalculate()
 
@@ -1605,6 +1615,25 @@ class RigolLoadCalculatorPage(QWidget):
 
     def _mark_waveform_user_edited(self, *_args: object) -> None:
         self._user_edited_waveform = True
+
+    def _on_waveform_changed(self, *_args: object) -> None:
+        is_dc = self.waveform_combo.currentText() == "DC"
+        if is_dc != self._waveform_is_dc:
+            fields = (self.wf_vpp_edit, self.wf_offset_edit, self.wf_high_edit, self.wf_low_edit)
+            if is_dc:
+                self._ac_waveform_levels = tuple(field.text() for field in fields)
+                offset_text = self._dc_waveform_offset_text
+                if offset_text is None:
+                    offset_text = self.wf_offset_edit.text()
+                levels = (self.wf_vpp_edit.text(), offset_text, offset_text, offset_text)
+            else:
+                self._dc_waveform_offset_text = self.wf_offset_edit.text()
+                levels = self._ac_waveform_levels
+            for field, value in zip(fields, levels, strict=True):
+                with QSignalBlocker(field):
+                    field.setText(value)
+            self._waveform_is_dc = is_dc
+        self._update_waveform_controls_visibility()
 
     def _update_waveform_controls_visibility(self, *_args: object) -> None:
         wf = self.waveform_combo.currentText().strip().upper()

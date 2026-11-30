@@ -231,7 +231,10 @@ def test_stripe_band_correction_tracks_sweep_and_preserves_local_features(transp
     state = MapProcessing(component="repair_stripe_bands_db",
                           stripe_bands_hz=((800e6, 822e6),),
                           protected_bands_hz=((814.5e6, 815.5e6),))
-    orient = lambda matrix: matrix.T if transpose else matrix
+
+    def orient(matrix):
+        return matrix.T if transpose else matrix
+
     kwargs = dict(unit="dB", frequencies_hz=f, coordinate_values=sweep, frequency_axis=int(not transpose))
     result = analyse_map(orient(source), state=state, **kwargs)
     np.testing.assert_allclose(result.values, orient(expected), atol=1e-12)

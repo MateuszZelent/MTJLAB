@@ -408,7 +408,10 @@ def _native_svg(widget, plot, title):
     bundled pyqtgraph SVG exporter this never reparses Qt's path command syntax.
     """
     namespace = "http://www.w3.org/2000/svg"
-    tag = lambda name: f"{{{namespace}}}{name}"
+
+    def tag(name: str) -> str:
+        return f"{{{namespace}}}{name}"
+
     root = ET.Element(
         tag("svg"),
         {

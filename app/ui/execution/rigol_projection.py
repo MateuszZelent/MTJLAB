@@ -22,21 +22,23 @@ class RigolPlanProjection:
     envelopes: dict[int, dict] = field(default_factory=dict)
 
     def summary(self):
+        def format_voltage(value: float) -> str:
+            return format_quantity_auto(value, 'voltage')
+
         lines = []
         for channel, envelope in self.envelopes.items():
             low, high = envelope['low'], envelope['high']
-            fmt = lambda value: format_quantity_auto(value, 'voltage')
             modes = '/'.join(sorted(envelope['waveforms']))
             loads = '/'.join(sorted(envelope['loads']))
             peak = max(abs(low), abs(high))
             open_peak = envelope['open_peak']
-            open_text = (f"; nominal open-circuit peak {fmt(open_peak)}"
+            open_text = (f"; nominal open-circuit peak {format_voltage(open_peak)}"
                          if not math.isclose(peak, open_peak, rel_tol=1e-12, abs_tol=1e-12) else '')
             if envelope['unknown_load']:
                 open_text = '; nominal open-circuit peak unconfirmed (LOAD preserved on instrument)'
             lines.append(
-                f"CH{channel} · {modes} · LOAD {loads} · range {fmt(low)} … {fmt(high)}; "
-                f"planned max |V| {fmt(peak)}{open_text}."
+                f"CH{channel} · {modes} · LOAD {loads} · range {format_voltage(low)} … "
+                f"{format_voltage(high)}; planned max |V| {format_voltage(peak)}{open_text}."
             )
         if not lines:
             return ''

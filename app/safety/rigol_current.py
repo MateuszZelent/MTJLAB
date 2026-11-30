@@ -99,7 +99,10 @@ def rigol_level_update_control(before_high: float, before_low: float, high: floa
     """Identify the single SCPI control, or a two-control OFF-only transaction."""
     if waveform.upper() == 'DC':
         return 'offset'
-    same = lambda a, b: abs(a - b) <= max(abs(b) * 1e-8, 1e-12)
+
+    def same(a: float, b: float) -> bool:
+        return abs(a - b) <= max(abs(b) * 1e-8, 1e-12)
+
     high_changed, low_changed = not same(high, before_high), not same(low, before_low)
     if high_changed and not low_changed:
         return 'high_level'
